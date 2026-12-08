@@ -1,0 +1,11 @@
+{
+  "name": "aqentra-department",
+  "displayName": "Aqentra Engineering Department",
+  "version": "1.0.0",
+  "description": "Specialized multi-role engineering department subagents for Aqentra (Flutter UI/UX, Supabase Fintech/Security, QA/Build, and Product Scope Audit).",
+  "suggestedPrompts": [
+    "Have flutter-ui-architect and backend-fintech-architect implement Phase 2 monetization",
+    "Ask qa-release-engineer to audit and test the UM registration and escrow wallet flows",
+    "Ask product-scope-reviewer to audit the 3 core modules for visual consistency"
+  ]
+}
