@@ -5,6 +5,7 @@ import 'package:aqentra/core/widgets/aqentra_button.dart';
 import 'package:aqentra/core/widgets/aqentra_text_field.dart';
 import 'package:aqentra/core/widgets/subject_pill.dart';
 import 'package:aqentra/core/config/supabase_config.dart';
+import 'package:aqentra/core/utils/scholar_level.dart';
 import 'package:aqentra/state/app_state.dart';
 import 'package:aqentra/models/person_model.dart';
 import 'package:aqentra/models/question_model.dart';
@@ -379,6 +380,42 @@ void main() {
         expect(state.campusPointsBalance, equals(pointsBefore + claimable.rewardCoins));
         expect(state.coinsBalance, equals(coinsAfterShop));
       }
+
+      // Expanded achievements & public profile badge showcase (max 3)
+      expect(state.achievements.length, equals(18));
+      final claimedIds = state.achievements.where((a) => a.isClaimed).map((a) => a.id).toList();
+      expect(claimedIds.length, greaterThanOrEqualTo(3));
+      expect(state.toggleEquippedBadge(claimedIds[0]), isTrue);
+      expect(state.toggleEquippedBadge(claimedIds[1]), isTrue);
+      expect(state.toggleEquippedBadge(claimedIds[2]), isTrue);
+      expect(state.currentUser!.equippedBadges.length, equals(3));
+      expect(state.toggleEquippedBadge(claimedIds[0]), isTrue); // unequip
+      expect(state.currentUser!.equippedBadges.length, equals(2));
+
+      // Cosmetic equip & lookup + inventory sync on Person
+      final gradCap = state.shopItems.firstWhere((item) => item.id == 'item_archie_grad_cap');
+      expect(state.buyShopItem(gradCap), isTrue);
+      expect(state.currentUser!.inventory.contains('item_archie_grad_cap'), isTrue);
+      expect(state.cosmeticForUser(state.currentUserId), equals('item_archie_grad_cap'));
+      state.equipCosmetic('item_archie_grad_cap'); // toggle off
+      expect(state.cosmeticForUser(state.currentUserId), isNull);
+
+      // Progressive ScholarLevel curve & Double XP booster
+      expect(ScholarLevelInfo.fromXp(0).level, equals(1));
+      expect(ScholarLevelInfo.fromXp(99).level, equals(1));
+      expect(ScholarLevelInfo.fromXp(100).level, equals(2));
+      expect(ScholarLevelInfo.fromXp(250).level, equals(3));
+      expect(ScholarLevelInfo.fromXp(250).rankTitle, equals('Campus Contributor'));
+      expect(state.hasDoubleXpActive, isTrue); // activated by item_xp_booster above
+
+      // Auto-flagging after 3 reports & Moderator capability
+      final targetQ = state.questions.first;
+      state.submitReport(targetType: 'question', targetId: targetQ.id, reason: 'Spam');
+      state.submitReport(targetType: 'question', targetId: targetQ.id, reason: 'Spam');
+      expect(state.questions.firstWhere((q) => q.id == targetQ.id).isFlagged, isFalse);
+      state.submitReport(targetType: 'question', targetId: targetQ.id, reason: 'Spam');
+      expect(state.questions.firstWhere((q) => q.id == targetQ.id).isFlagged, isTrue);
+      expect(const Person(id: 'm1', isModerator: true).canModerate, isTrue);
     });
   });
 }

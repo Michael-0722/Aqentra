@@ -4,9 +4,11 @@ import '../../../core/theme/app_typography.dart';
 import '../../../core/widgets/aqentra_avatar.dart';
 import '../../../core/widgets/aqentra_button.dart';
 import '../../../core/widgets/hover_card.dart';
+import '../../../core/widgets/scholar_level_pill.dart';
 import '../../../core/widgets/subject_pill.dart';
 import '../../../core/widgets/verified_badge.dart';
 import '../../../models/person_model.dart';
+import '../../../state/seed_data.dart';
 
 class TutorCard extends StatelessWidget {
   final Person tutor;
@@ -57,6 +59,7 @@ class TutorCard extends StatelessWidget {
                       radius: 24,
                       showOnlineDot: true,
                       isOnline: tutor.isOnline,
+                      equippedCosmetic: tutor.equippedCosmetic,
                     ),
                     const SizedBox(width: 12),
                     Expanded(
@@ -82,13 +85,37 @@ class TutorCard extends StatelessWidget {
                             ],
                           ),
                           const SizedBox(height: 2),
-                          Text(
-                            tutor.schoolName ?? 'Campus Peer Tutor',
-                            style: AppTypography.bodySmall.copyWith(
-                              fontSize: 12,
-                              color: mutedTextColor,
-                            ),
-                            overflow: TextOverflow.ellipsis,
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  tutor.schoolName ?? 'Campus Peer Tutor',
+                                  style: AppTypography.bodySmall.copyWith(
+                                    fontSize: 12,
+                                    color: mutedTextColor,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              ScholarLevelPill(xp: tutor.xp, compact: true),
+                              if (tutor.equippedBadges.isNotEmpty) ...[
+                                const SizedBox(width: 5),
+                                ...tutor.equippedBadges.take(2).map((badgeId) {
+                                  final ach = SeedData.achievements
+                                      .where((a) => a.id == badgeId)
+                                      .firstOrNull;
+                                  if (ach == null) return const SizedBox.shrink();
+                                  return Padding(
+                                    padding: const EdgeInsets.only(right: 3),
+                                    child: Tooltip(
+                                      message: ach.title,
+                                      child: Text(ach.icon, style: const TextStyle(fontSize: 12)),
+                                    ),
+                                  );
+                                }),
+                              ],
+                            ],
                           ),
                         ],
                       ),

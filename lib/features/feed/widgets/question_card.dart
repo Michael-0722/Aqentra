@@ -7,6 +7,8 @@ import '../../../core/widgets/question_image_gallery.dart';
 import '../../../core/widgets/subject_pill.dart';
 import '../../../core/widgets/verified_badge.dart';
 import '../../../models/question_model.dart';
+import '../../../state/app_state.dart';
+import '../../profile/public_profile_screen.dart';
 
 class QuestionCard extends StatelessWidget {
   final Question question;
@@ -63,30 +65,69 @@ class QuestionCard extends StatelessWidget {
                 // Author Row
                 Row(
                   children: [
-                    AqentraAvatar(
-                      imageUrl: question.authorAvatar,
-                      name: question.authorName,
-                      radius: 16,
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
+                    GestureDetector(
+                      onTap: !question.isAnonymous && question.authorId.isNotEmpty
+                          ? () {
+                              Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => PublicProfileScreen(
+                                    userId: question.authorId,
+                                  ),
+                                ),
+                              );
+                            }
+                          : null,
                       child: Row(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          Flexible(
-                            child: Text(
-                              question.authorName,
-                              style: AppTypography.titleMedium.copyWith(
-                                fontSize: 14,
-                                color: primaryTextColor,
-                              ),
-                              overflow: TextOverflow.ellipsis,
-                            ),
+                          AqentraAvatar(
+                            imageUrl: question.isAnonymous
+                                ? null
+                                : AqentraScope.of(context).avatarForUser(
+                                    question.authorId,
+                                    fallback: question.authorAvatar,
+                                  ),
+                            name: question.authorName,
+                            radius: 16,
+                            equippedCosmetic: question.isAnonymous
+                                ? null
+                                : AqentraScope.of(context).cosmeticForUser(question.authorId),
                           ),
-                          if (question.authorVerified) ...[
-                            const SizedBox(width: 4),
-                            const VerifiedBadge(size: 14),
-                          ],
+                          const SizedBox(width: 10),
                         ],
+                      ),
+                    ),
+                    Expanded(
+                      child: GestureDetector(
+                        onTap: !question.isAnonymous && question.authorId.isNotEmpty
+                            ? () {
+                                Navigator.of(context).push(
+                                  MaterialPageRoute(
+                                    builder: (_) => PublicProfileScreen(
+                                      userId: question.authorId,
+                                    ),
+                                  ),
+                                );
+                              }
+                            : null,
+                        child: Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                question.authorName,
+                                style: AppTypography.titleMedium.copyWith(
+                                  fontSize: 14,
+                                  color: primaryTextColor,
+                                ),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            if (question.authorVerified) ...[
+                              const SizedBox(width: 4),
+                              const VerifiedBadge(size: 14),
+                            ],
+                          ],
+                        ),
                       ),
                     ),
                     Text(
@@ -134,6 +175,48 @@ class QuestionCard extends StatelessWidget {
                         ),
                       ],
                     ),
+                    if (question.isPinned) ...[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: AppColors.blurple.withValues(alpha: isDark ? 0.22 : 0.12),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: AppColors.blurple.withValues(alpha: 0.4),
+                          ),
+                        ),
+                        child: const Text(
+                          '🚀 Boosted',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            color: AppColors.blurple,
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (question.isFlagged) ...[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: AppColors.amber.withValues(alpha: isDark ? 0.22 : 0.14),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: AppColors.amber.withValues(alpha: 0.45),
+                          ),
+                        ),
+                        child: Text(
+                          '⚠ Under Review',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            color: isDark ? AppColors.amber : AppColors.amberDark,
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
                 const SizedBox(height: 10),
@@ -158,6 +241,48 @@ class QuestionCard extends StatelessWidget {
                           style: AppTypography.bodySmall.copyWith(
                             fontSize: 11,
                             color: mutedTextColor,
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (question.isPinned) ...[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: AppColors.blurple.withValues(alpha: isDark ? 0.22 : 0.12),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: AppColors.blurple.withValues(alpha: 0.4),
+                          ),
+                        ),
+                        child: const Text(
+                          '🚀 Boosted',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            color: AppColors.blurple,
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (question.isFlagged) ...[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: AppColors.amber.withValues(alpha: isDark ? 0.22 : 0.14),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: AppColors.amber.withValues(alpha: 0.45),
+                          ),
+                        ),
+                        child: Text(
+                          '⚠ Under Review',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            color: isDark ? AppColors.amber : AppColors.amberDark,
                           ),
                         ),
                       ),
@@ -192,8 +317,8 @@ class QuestionCard extends StatelessWidget {
                   const SizedBox(height: 12),
                   QuestionImageGallery(
                     imageUrls: question.imageUrls,
-                    singleImageHeight: 170,
-                    multiImageHeight: 120,
+                    singleImageHeight: 280,
+                    multiImageHeight: 175,
                   ),
                 ],
                 const SizedBox(height: 14),

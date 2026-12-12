@@ -10,6 +10,9 @@ class Question {
   final String body;
   final List<String> imageUrls;
   final bool isAnonymous;
+  final bool isFlagged;
+  final int flagCount;
+  final bool isPinned;
   final int viewCount;
   final int likeCount;
   final int answerCount;
@@ -28,6 +31,9 @@ class Question {
     required this.body,
     this.imageUrls = const [],
     this.isAnonymous = false,
+    this.isFlagged = false,
+    this.flagCount = 0,
+    this.isPinned = false,
     this.viewCount = 0,
     this.likeCount = 0,
     this.answerCount = 0,
@@ -50,6 +56,9 @@ class Question {
           (json['imageUrls'] as List<dynamic>?)?.map((e) => e.toString()).toList() ??
           const [],
       isAnonymous: json['is_anonymous'] as bool? ?? json['isAnonymous'] as bool? ?? false,
+      isFlagged: json['is_flagged'] as bool? ?? json['isFlagged'] as bool? ?? false,
+      flagCount: (json['flag_count'] as num?)?.toInt() ?? (json['flagCount'] as num?)?.toInt() ?? 0,
+      isPinned: json['is_pinned'] as bool? ?? json['isPinned'] as bool? ?? false,
       viewCount: (json['view_count'] as num?)?.toInt() ?? (json['viewCount'] as num?)?.toInt() ?? 0,
       likeCount: (json['like_count'] as num?)?.toInt() ?? (json['likeCount'] as num?)?.toInt() ?? 0,
       answerCount: (json['answer_count'] as num?)?.toInt() ?? (json['answerCount'] as num?)?.toInt() ?? 0,
@@ -75,6 +84,9 @@ class Question {
       'body': body,
       'image_urls': imageUrls,
       'is_anonymous': isAnonymous,
+      'is_flagged': isFlagged,
+      'flag_count': flagCount,
+      'is_pinned': isPinned,
       'view_count': viewCount,
       'like_count': likeCount,
       'answer_count': answerCount,
@@ -95,6 +107,9 @@ class Question {
     String? body,
     List<String>? imageUrls,
     bool? isAnonymous,
+    bool? isFlagged,
+    int? flagCount,
+    bool? isPinned,
     int? viewCount,
     int? likeCount,
     int? answerCount,
@@ -113,6 +128,9 @@ class Question {
       body: body ?? this.body,
       imageUrls: imageUrls ?? this.imageUrls,
       isAnonymous: isAnonymous ?? this.isAnonymous,
+      isFlagged: isFlagged ?? this.isFlagged,
+      flagCount: flagCount ?? this.flagCount,
+      isPinned: isPinned ?? this.isPinned,
       viewCount: viewCount ?? this.viewCount,
       likeCount: likeCount ?? this.likeCount,
       answerCount: answerCount ?? this.answerCount,

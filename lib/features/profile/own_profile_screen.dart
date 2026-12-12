@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_typography.dart';
+import '../../core/utils/scholar_level.dart';
 import '../../core/widgets/aqentra_avatar.dart';
 import '../../core/widgets/aqentra_bottom_nav.dart';
 import '../../core/widgets/aqentra_button.dart';
+import '../../core/widgets/scholar_level_pill.dart';
 import '../../core/widgets/status_pill.dart';
 import '../../core/widgets/subject_pill.dart';
 import '../../core/widgets/verified_badge.dart';
@@ -13,6 +15,7 @@ import '../../state/app_state.dart';
 import '../home/widgets/achievements_sheet.dart';
 import '../home/widgets/campus_shop_sheet.dart';
 import '../home/widgets/top_up_dialog.dart';
+import 'public_profile_screen.dart';
 
 class OwnProfileScreen extends StatefulWidget {
   final void Function(String route)? onNavigate;
@@ -100,10 +103,7 @@ class _OwnProfileScreenState extends State<OwnProfileScreen> {
     final userAnswers = appState.answers.where((a) => a.authorId == user.id).length;
     final claimedAchievements = appState.achievements.where((a) => a.isClaimed).length;
 
-    // XP calculation: 200 XP per level
-    final currentLevel = (user.xp ~/ 200) + 1;
-    final xpInCurrentLevel = user.xp % 200;
-    final xpProgress = (xpInCurrentLevel / 200.0).clamp(0.0, 1.0);
+    final levelInfo = ScholarLevelInfo.fromXp(user.xp);
 
     return Scaffold(
       backgroundColor: canvasColor,
@@ -139,6 +139,7 @@ class _OwnProfileScreenState extends State<OwnProfileScreen> {
                     radius: 40,
                     showOnlineDot: true,
                     isOnline: true,
+                    equippedCosmetic: user.equippedCosmetic,
                   ),
                   const SizedBox(height: 12),
                   Row(
@@ -167,6 +168,8 @@ class _OwnProfileScreenState extends State<OwnProfileScreen> {
                     textAlign: TextAlign.center,
                     style: AppTypography.bodySmall.copyWith(color: mutedText),
                   ),
+                  const SizedBox(height: 8),
+                  ScholarLevelPill(xp: user.xp),
                   if (user.bio != null && user.bio!.isNotEmpty) ...[
                     const SizedBox(height: 10),
                     Text(
@@ -189,15 +192,110 @@ class _OwnProfileScreenState extends State<OwnProfileScreen> {
                           .toList(),
                     ),
                   ],
+                  if (user.equippedCosmetic != null) ...[
+                    const SizedBox(height: 8),
+                    Builder(
+                      builder: (ctx) {
+                        final cosmetic = appState.shopItems
+                            .where((i) => i.id == user.equippedCosmetic)
+                            .firstOrNull;
+                        if (cosmetic == null) return const SizedBox.shrink();
+                        return Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: AppColors.amber.withValues(alpha: isDark ? 0.16 : 0.12),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: AppColors.amber.withValues(alpha: 0.45),
+                            ),
+                          ),
+                          child: Text(
+                            '${cosmetic.icon} ${cosmetic.name}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: isDark ? AppColors.amber : AppColors.amberDark,
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                  if (user.equippedBadges.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      alignment: WrapAlignment.center,
+                      children: user.equippedBadges.map((badgeId) {
+                        final ach = appState.achievements
+                            .where((a) => a.id == badgeId)
+                            .firstOrNull;
+                        if (ach == null) return const SizedBox.shrink();
+                        return Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                          decoration: BoxDecoration(
+                            color: AppColors.blurple.withValues(alpha: isDark ? 0.16 : 0.1),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: AppColors.blurple.withValues(alpha: 0.35),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(ach.icon, style: const TextStyle(fontSize: 12)),
+                              const SizedBox(width: 5),
+                              Text(
+                                ach.title,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: primaryText,
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                  ],
                   const SizedBox(height: 16),
-                  AqentraButton(
-                    key: const Key('edit_profile_button'),
-                    label: 'Edit Profile',
-                    icon: Icons.edit_outlined,
-                    variant: ButtonVariant.secondary,
-                    isFullWidth: true,
-                    isTactile: false,
-                    onPressed: () => _navigateTo('/me/edit'),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: AqentraButton(
+                          key: const Key('edit_profile_button'),
+                          label: 'Edit Profile',
+                          icon: Icons.edit_outlined,
+                          variant: ButtonVariant.secondary,
+                          isFullWidth: true,
+                          isTactile: false,
+                          onPressed: () => _navigateTo('/me/edit'),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: AqentraButton(
+                          key: const Key('preview_public_profile_button'),
+                          label: 'Public View',
+                          icon: Icons.visibility_outlined,
+                          variant: ButtonVariant.secondary,
+                          isFullWidth: true,
+                          isTactile: false,
+                          onPressed: () {
+                            Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (_) => PublicProfileScreen(
+                                  userId: user.id,
+                                  onNavigate: widget.onNavigate,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -231,7 +329,7 @@ class _OwnProfileScreenState extends State<OwnProfileScreen> {
                             const SizedBox(width: 8),
                             Flexible(
                               child: Text(
-                                'Level $currentLevel Scholar',
+                                'Lv.${levelInfo.level} · ${levelInfo.rankTitle}',
                                 style: AppTypography.titleMedium.copyWith(
                                   fontWeight: FontWeight.w700,
                                   color: primaryText,
@@ -240,6 +338,24 @@ class _OwnProfileScreenState extends State<OwnProfileScreen> {
                                 overflow: TextOverflow.ellipsis,
                               ),
                             ),
+                            if (appState.hasDoubleXpActive) ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: AppColors.amber.withValues(alpha: 0.18),
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  '2× XP',
+                                  style: TextStyle(
+                                    color: isDark ? AppColors.amber : AppColors.amberDark,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ],
                         ),
                       ),
@@ -260,16 +376,28 @@ class _OwnProfileScreenState extends State<OwnProfileScreen> {
                     borderRadius: BorderRadius.circular(6),
                     child: LinearProgressIndicator(
                       key: const Key('profile_xp_progress_bar'),
-                      value: xpProgress,
+                      value: levelInfo.progress,
                       minHeight: 7,
                       backgroundColor: isDark ? AppColors.darkCanvas : AppColors.slateExtraLight,
-                      valueColor: const AlwaysStoppedAnimation<Color>(AppColors.blurple),
+                      valueColor: AlwaysStoppedAnimation<Color>(levelInfo.rankColor),
                     ),
                   ),
                   const SizedBox(height: 8),
-                  Text(
-                    '${200 - xpInCurrentLevel} XP to Level ${currentLevel + 1}',
-                    style: AppTypography.bodySmall.copyWith(color: mutedText),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        '${levelInfo.xpIntoLevel}/${levelInfo.xpForNextLevel} XP this level',
+                        style: AppTypography.bodySmall.copyWith(color: mutedText),
+                      ),
+                      Text(
+                        '${levelInfo.xpRemaining} XP to Lv.${levelInfo.level + 1}',
+                        style: AppTypography.bodySmall.copyWith(
+                          color: mutedText,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -426,6 +554,16 @@ class _OwnProfileScreenState extends State<OwnProfileScreen> {
                     iconColor: primaryText,
                     title: 'Scholar Achievements',
                     trailingText: '$claimedAchievements/${appState.achievements.length}',
+                    primaryText: primaryText,
+                    mutedText: mutedText,
+                    onTap: () => AchievementsSheet.show(context),
+                  ),
+                  Divider(height: 1, thickness: 1, indent: 48, color: borderColor),
+                  _buildCleanRow(
+                    icon: Icons.push_pin_outlined,
+                    iconColor: AppColors.blurple,
+                    title: 'Public Badge Showcase',
+                    trailingText: '${user.equippedBadges.length}/${AppState.maxEquippedBadges} equipped',
                     primaryText: primaryText,
                     mutedText: mutedText,
                     onTap: () => AchievementsSheet.show(context),
@@ -587,13 +725,15 @@ class _OwnProfileScreenState extends State<OwnProfileScreen> {
                     primaryText: primaryText,
                     mutedText: mutedText,
                   ),
-                  if (user.isAdmin) ...[
+                  if (user.canModerate) ...[
                     Divider(height: 1, thickness: 1, indent: 48, color: borderColor),
                     _buildCleanRow(
                       key: const Key('profile_admin_tile'),
-                      icon: Icons.admin_panel_settings_outlined,
+                      icon: user.isAdmin
+                          ? Icons.admin_panel_settings_outlined
+                          : Icons.shield_outlined,
                       iconColor: isDark ? AppColors.amber : AppColors.amberDark,
-                      title: 'Admin Panel',
+                      title: user.isAdmin ? 'Admin Panel' : 'Moderation Queue',
                       primaryText: primaryText,
                       mutedText: mutedText,
                       onTap: () => _navigateTo('/admin'),

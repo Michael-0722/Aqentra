@@ -4,6 +4,7 @@ import '../theme/app_typography.dart';
 import 'aqentra_avatar.dart';
 import 'aqentra_logo.dart';
 import 'spotlight_search_modal.dart';
+import '../../features/home/widgets/campus_shop_sheet.dart';
 import '../../state/app_state.dart';
 
 class AqentraAppBar extends StatelessWidget implements PreferredSizeWidget {
@@ -273,6 +274,47 @@ class AqentraAppBar extends StatelessWidget implements PreferredSizeWidget {
                 icon: Icon(Icons.search_rounded, color: primaryTextColor, size: 21),
                 onPressed: () => SpotlightSearchModal.show(context),
               ),
+            if (onShopTap != null)
+              Builder(
+                builder: (ctx) {
+                  final bagCount = AqentraScope.maybeOf(ctx)?.userInventory.length ?? 0;
+                  return IconButton(
+                    key: const Key('app_bar_inventory_button'),
+                    tooltip: 'My Bag ($bagCount)',
+                    padding: const EdgeInsets.all(6),
+                    constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                    icon: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        Icon(Icons.backpack_outlined, color: primaryTextColor, size: 21),
+                        if (bagCount > 0)
+                          Positioned(
+                            right: -3,
+                            top: -3,
+                            child: Container(
+                              padding: const EdgeInsets.all(3),
+                              decoration: const BoxDecoration(
+                                color: AppColors.blurple,
+                                shape: BoxShape.circle,
+                              ),
+                              constraints: const BoxConstraints(minWidth: 14, minHeight: 14),
+                              alignment: Alignment.center,
+                              child: Text(
+                                bagCount > 9 ? '9+' : '$bagCount',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 8.5,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    onPressed: () => CampusShopSheet.show(ctx, initialCategory: 'My Bag'),
+                  );
+                },
+              ),
             if (onNotificationTap != null)
               IconButton(
                 key: const Key('app_bar_notifications_button'),
@@ -327,16 +369,22 @@ class AqentraAppBar extends StatelessWidget implements PreferredSizeWidget {
               },
             ),
             if (userName != null) ...[
-              GestureDetector(
-                onTap: onAvatarTap,
-                child: Padding(
-                  padding: const EdgeInsets.only(right: 14, left: 4),
-                  child: AqentraAvatar(
-                    imageUrl: avatarUrl,
-                    name: userName!,
-                    radius: 16,
-                  ),
-                ),
+              Builder(
+                builder: (ctx) {
+                  final equippedCosmetic = AqentraScope.of(ctx).currentUser?.equippedCosmetic;
+                  return GestureDetector(
+                    onTap: onAvatarTap,
+                    child: Padding(
+                      padding: const EdgeInsets.only(right: 14, left: 4),
+                      child: AqentraAvatar(
+                        imageUrl: avatarUrl,
+                        name: userName!,
+                        radius: 16,
+                        equippedCosmetic: equippedCosmetic,
+                      ),
+                    ),
+                  );
+                },
               ),
             ] else
               const SizedBox(width: 8),

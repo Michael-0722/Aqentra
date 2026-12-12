@@ -12,6 +12,7 @@ class Person {
   final bool isTutor;
   final bool isVerified;
   final bool isAdmin;
+  final bool isModerator;
   final bool isTutorPending;
   final bool isOnline;
   final int xp;
@@ -25,6 +26,9 @@ class Person {
   final double pendingEscrow;
   final int campusPoints;
   final String? equippedCosmetic;
+  final List<String> equippedBadges;
+  final List<String> inventory;
+  final List<String> claimedAchievements;
   final List<String> availableDays;
   final String availableWindow;
   final List<int> supportedDurations;
@@ -44,6 +48,7 @@ class Person {
     this.isTutor = false,
     this.isVerified = false,
     this.isAdmin = false,
+    this.isModerator = false,
     this.isTutorPending = false,
     this.isOnline = false,
     this.xp = 0,
@@ -57,6 +62,9 @@ class Person {
     this.pendingEscrow = 0.0,
     this.campusPoints = 0,
     this.equippedCosmetic,
+    this.equippedBadges = const [],
+    this.inventory = const [],
+    this.claimedAchievements = const [],
     this.availableDays = const ['Mon', 'Wed', 'Fri'],
     this.availableWindow = '2:00 PM - 6:00 PM',
     this.supportedDurations = const [30, 45, 60],
@@ -86,10 +94,16 @@ class Person {
       lastName.trim().isNotEmpty ? lastName.trim() : splitFullName(_displayName).$2;
 
   int get streakDays => streak;
-  String get role => isAdmin ? 'admin' : 'user';
+  String get role => isAdmin ? 'admin' : (isModerator ? 'moderator' : 'user');
+  bool get canModerate => isAdmin || isModerator;
   bool get isFreeVolunteer => hourlyRate <= 0.0;
 
   factory Person.fromJson(Map<String, dynamic> json) {
+    final rawBadges = json['equipped_badges'] as List<dynamic>? ??
+        json['equippedBadges'] as List<dynamic>?;
+    final rawInventory = json['inventory'] as List<dynamic>?;
+    final rawClaimed = json['claimed_achievements'] as List<dynamic>? ??
+        json['claimedAchievements'] as List<dynamic>?;
     final rawDays = json['available_days'] as List<dynamic>? ??
         json['availableDays'] as List<dynamic>?;
     final rawDurations = json['supported_durations'] as List<dynamic>? ??
@@ -121,6 +135,7 @@ class Person {
       isTutor: json['is_tutor'] as bool? ?? json['isTutor'] as bool? ?? false,
       isVerified: json['is_verified'] as bool? ?? json['isVerified'] as bool? ?? false,
       isAdmin: json['is_admin'] as bool? ?? json['isAdmin'] as bool? ?? false,
+      isModerator: json['is_moderator'] as bool? ?? json['isModerator'] as bool? ?? false,
       isTutorPending: json['is_tutor_pending'] as bool? ?? json['isTutorPending'] as bool? ?? false,
       isOnline: json['is_online'] as bool? ?? json['isOnline'] as bool? ?? false,
       xp: (json['xp'] as num?)?.toInt() ?? 0,
@@ -145,6 +160,15 @@ class Person {
           0,
       equippedCosmetic: json['equipped_cosmetic'] as String? ??
           json['equippedCosmetic'] as String?,
+      equippedBadges: rawBadges != null
+          ? rawBadges.map((e) => e.toString()).toList()
+          : const [],
+      inventory: rawInventory != null
+          ? rawInventory.map((e) => e.toString()).toList()
+          : const [],
+      claimedAchievements: rawClaimed != null
+          ? rawClaimed.map((e) => e.toString()).toList()
+          : const [],
       availableDays: rawDays != null
           ? rawDays.map((e) => e.toString()).toList()
           : const ['Mon', 'Wed', 'Fri'],
@@ -178,6 +202,7 @@ class Person {
       'is_tutor': isTutor,
       'is_verified': isVerified,
       'is_admin': isAdmin,
+      'is_moderator': isModerator,
       'is_tutor_pending': isTutorPending,
       'is_online': isOnline,
       'xp': xp,
@@ -191,6 +216,9 @@ class Person {
       'pending_escrow': pendingEscrow,
       'campus_points': campusPoints,
       'equipped_cosmetic': equippedCosmetic,
+      'equipped_badges': equippedBadges,
+      'inventory': inventory,
+      'claimed_achievements': claimedAchievements,
       'available_days': availableDays,
       'available_window': availableWindow,
       'supported_durations': supportedDurations,
@@ -212,6 +240,7 @@ class Person {
     bool? isTutor,
     bool? isVerified,
     bool? isAdmin,
+    bool? isModerator,
     bool? isTutorPending,
     bool? isOnline,
     int? xp,
@@ -225,6 +254,10 @@ class Person {
     double? pendingEscrow,
     int? campusPoints,
     String? equippedCosmetic,
+    bool clearEquippedCosmetic = false,
+    List<String>? equippedBadges,
+    List<String>? inventory,
+    List<String>? claimedAchievements,
     List<String>? availableDays,
     String? availableWindow,
     List<int>? supportedDurations,
@@ -254,6 +287,7 @@ class Person {
       isTutor: isTutor ?? this.isTutor,
       isVerified: isVerified ?? this.isVerified,
       isAdmin: isAdmin ?? this.isAdmin,
+      isModerator: isModerator ?? this.isModerator,
       isTutorPending: isTutorPending ?? this.isTutorPending,
       isOnline: isOnline ?? this.isOnline,
       xp: xp ?? this.xp,
@@ -266,7 +300,11 @@ class Person {
       withdrawableBalance: withdrawableBalance ?? this.withdrawableBalance,
       pendingEscrow: pendingEscrow ?? this.pendingEscrow,
       campusPoints: campusPoints ?? this.campusPoints,
-      equippedCosmetic: equippedCosmetic ?? this.equippedCosmetic,
+      equippedCosmetic:
+          clearEquippedCosmetic ? null : (equippedCosmetic ?? this.equippedCosmetic),
+      equippedBadges: equippedBadges ?? this.equippedBadges,
+      inventory: inventory ?? this.inventory,
+      claimedAchievements: claimedAchievements ?? this.claimedAchievements,
       availableDays: availableDays ?? this.availableDays,
       availableWindow: availableWindow ?? this.availableWindow,
       supportedDurations: supportedDurations ?? this.supportedDurations,

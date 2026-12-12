@@ -1,18 +1,21 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import '../../core/constants/app_constants.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_typography.dart';
+import '../../core/utils/file_download_helper.dart';
 import '../../core/widgets/aqentra_avatar.dart';
 import '../../core/widgets/aqentra_bottom_sheet.dart';
-import '../../core/widgets/aqentra_button.dart';
 import '../../core/widgets/aqentra_confirm_dialog.dart';
-import '../../core/widgets/aqentra_text_field.dart';
+import '../../core/widgets/question_image_gallery.dart';
 import '../../core/widgets/xp_reward_overlay.dart';
 import '../../models/chat_message_model.dart';
 import '../../models/tutoring_model.dart';
 import '../../state/app_state.dart';
+import '../profile/public_profile_screen.dart';
 import '../tutoring/widgets/rate_session_sheet.dart';
 import '../tutoring/widgets/schedule_picker_widgets.dart';
 import 'widgets/code_block.dart';
@@ -20,11 +23,13 @@ import 'widgets/code_block.dart';
 class TutoringChatScreen extends StatefulWidget {
   final String sessionId;
   final void Function(String route)? onNavigate;
+  final Future<({String name, String? path})?> Function()? onPickAttachment;
 
   const TutoringChatScreen({
     super.key,
     required this.sessionId,
     this.onNavigate,
+    this.onPickAttachment,
   });
 
   @override
@@ -35,6 +40,9 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
   final TextEditingController _messageController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   bool _isCodeMode = false;
+  ({String title, String type, String url, String fileName})? _stagedAttachment;
+  ChatMessage? _replyingTo;
+  ChatMessage? _editingMessage;
   Timer? _typingDebounce;
   AppState? _appState;
   int _lastMessageCount = 0;
@@ -103,7 +111,8 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
 
   void _handleSend(AppState appState) {
     final text = _messageController.text.trim();
-    if (text.isEmpty) return;
+    final staged = _stagedAttachment;
+    if (text.isEmpty && staged == null) return;
 
     if (text.length > AppConstants.maxChatLength) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -122,18 +131,78 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
     _typingDebounce?.cancel();
     appState.setTyping(widget.sessionId, false);
 
+    if (_editingMessage != null) {
+      if (text.isEmpty) return;
+      appState.editChatMessage(_editingMessage!.id, text);
+      _messageController.clear();
+      setState(() {
+        _editingMessage = null;
+        _isCodeMode = false;
+      });
+      return;
+    }
+
+    final reply = _replyingTo;
+    final replySnippet = reply == null
+        ? null
+        : (reply.messageType == 'material'
+            ? '${reply.attachmentType ?? "Attachment"}: ${reply.attachmentTitle ?? reply.body}'
+            : reply.body);
+
+    if (staged != null) {
+      appState.sendChatMessage(
+        widget.sessionId,
+        text.isNotEmpty ? text : 'Shared ${staged.type}: ${staged.fileName}',
+        messageType: 'material',
+        attachmentTitle: staged.fileName,
+        attachmentType: staged.type,
+        attachmentUrl: staged.url,
+        replyToMessageId: reply?.id,
+        replyToSenderName: reply?.senderName ?? 'Peer',
+        replyToBody: replySnippet,
+      );
+      _messageController.clear();
+      setState(() {
+        _stagedAttachment = null;
+        _replyingTo = null;
+        _isCodeMode = false;
+      });
+      _scrollToBottom();
+      return;
+    }
+
     final type = _isCodeMode || text.startsWith('```') ? 'code' : 'text';
     appState.sendChatMessage(
       widget.sessionId,
       text,
       messageType: type,
+      replyToMessageId: reply?.id,
+      replyToSenderName: reply?.senderName ?? 'Peer',
+      replyToBody: replySnippet,
     );
 
     _messageController.clear();
     setState(() {
+      _replyingTo = null;
       _isCodeMode = false;
     });
     _scrollToBottom();
+  }
+
+  void _openPeerProfile(String? peerId) {
+    if (peerId == null || peerId.isEmpty) return;
+    if (widget.onNavigate != null) {
+      widget.onNavigate!('/user/$peerId');
+    } else {
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => PublicProfileScreen(
+            userId: peerId,
+            onNavigate: widget.onNavigate,
+          ),
+        ),
+      );
+    }
   }
 
   @override
@@ -151,21 +220,47 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
     final String peerName = (session != null
         ? (isStudent ? session.tutorName : session.studentName)
         : null) ?? 'Tutoring Chat';
-    final peerAvatar = isStudent ? session?.tutorAvatar : session?.studentAvatar;
     final peerId = isStudent ? session?.tutorId : session?.studentId;
+    final peerAvatar = appState.avatarForUser(
+      peerId,
+      fallback: isStudent ? session?.tutorAvatar : session?.studentAvatar,
+    );
 
     final isPeerOnline = appState.isPeerOnline(widget.sessionId, peerId);
     final isPeerTyping = appState.isPeerTyping(widget.sessionId, peerId);
 
-    // Filter messages for this session
+    // Filter messages across all sessions with this peer so repeat bookings keep chat history
+    final peerSessionIds = session != null
+        ? appState.sessions
+            .where((s) => s.tutorId == session!.tutorId && s.studentId == session.studentId)
+            .map((s) => s.id)
+            .toSet()
+        : {widget.sessionId};
     final sessionMessages = appState.chatMessages
-        .where((m) => m.sessionId == widget.sessionId)
-        .toList();
+        .where((m) => peerSessionIds.contains(m.sessionId))
+        .toList()
+      ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
 
-    // Auto-scroll when new message arrives
+    // Auto-scroll when new message arrives & mark peer messages seen
     if (sessionMessages.length > _lastMessageCount) {
       _lastMessageCount = sessionMessages.length;
       _scrollToBottom();
+    }
+    if (sessionMessages.any(
+      (m) => m.senderId != appState.currentUserId && m.status != 'seen',
+    )) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) appState.markChatMessagesSeen(widget.sessionId);
+      });
+    }
+
+    var lastMyMsgIndex = -1;
+    for (var i = sessionMessages.length - 1; i >= 0; i--) {
+      final m = sessionMessages[i];
+      if (m.senderId == appState.currentUserId && m.messageType != 'system') {
+        lastMyMsgIndex = i;
+        break;
+      }
     }
 
     return Scaffold(
@@ -183,72 +278,81 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
             }
           },
         ),
-        title: Row(
-          children: [
-            AqentraAvatar(
-              name: peerName,
-              imageUrl: peerAvatar,
-              radius: 18,
-              showOnlineDot: true,
-              isOnline: isPeerOnline,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
+        title: InkWell(
+          key: const Key('chat_peer_profile_btn'),
+          borderRadius: BorderRadius.circular(12),
+          onTap: peerId != null ? () => _openPeerProfile(peerId) : null,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Row(
+              children: [
+                AqentraAvatar(
+                  name: peerName,
+                  imageUrl: peerAvatar,
+                  radius: 18,
+                  showOnlineDot: true,
+                  isOnline: isPeerOnline,
+                  equippedCosmetic: peerId != null ? appState.cosmeticForUser(peerId) : null,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Flexible(
-                        child: Text(
-                          peerName,
-                          style: AppTypography.titleMedium.copyWith(fontSize: 16),
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              peerName,
+                              style: AppTypography.titleMedium.copyWith(fontSize: 16),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                            decoration: BoxDecoration(
+                              color: (isPeerOnline ? AppColors.emerald : AppColors.slate).withValues(alpha: 0.15),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 6,
+                                  height: 6,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: isPeerOnline ? AppColors.emerald : AppColors.slate,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  isPeerOnline ? 'Online' : 'Offline',
+                                  key: const Key('peer_online_status_text'),
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.bold,
+                                    color: isPeerOnline ? AppColors.emerald : AppColors.slate,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (session != null)
+                        Text(
+                          '${session.subject} • Tap to view profile',
+                          style: AppTypography.bodySmall.copyWith(fontSize: 11),
                           overflow: TextOverflow.ellipsis,
                         ),
-                      ),
-                      const SizedBox(width: 6),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-                        decoration: BoxDecoration(
-                          color: (isPeerOnline ? AppColors.emerald : AppColors.slate).withValues(alpha: 0.15),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              width: 6,
-                              height: 6,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: isPeerOnline ? AppColors.emerald : AppColors.slate,
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              isPeerOnline ? 'Online' : 'Offline',
-                              key: const Key('peer_online_status_text'),
-                              style: TextStyle(
-                                fontSize: 10,
-                                fontWeight: FontWeight.bold,
-                                color: isPeerOnline ? AppColors.emerald : AppColors.slate,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
                     ],
                   ),
-                  if (session != null)
-                    Text(
-                      '${session.subject} • Session',
-                      style: AppTypography.bodySmall.copyWith(fontSize: 11),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                ],
-              ),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
         actions: [
           IconButton(
@@ -295,7 +399,7 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
                 if (value == 'complete') {
                   _confirmAndCompleteSession(appState, session!, isStudent);
                 } else if (value == 'cancel') {
-                  _confirmAndCancelSession(appState, session!);
+                  _confirmAndCancelSession(appState, session!, isStudent);
                 }
               },
               itemBuilder: (ctx) {
@@ -303,7 +407,7 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
                 final completeColor = isDark ? AppColors.emerald : AppColors.emeraldDark;
                 final status = session!.status.toLowerCase();
                 return [
-                  if (status == 'accepted')
+                  if (isStudent && status == 'accepted')
                     PopupMenuItem<String>(
                       key: const Key('chat_complete_session_btn'),
                       value: 'complete',
@@ -318,7 +422,7 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
                         ],
                       ),
                     ),
-                  if (isStudent && status == 'pending')
+                  if (status == 'accepted' || (isStudent && status == 'pending'))
                     PopupMenuItem<String>(
                       key: const Key('chat_cancel_session_btn'),
                       value: 'cancel',
@@ -327,7 +431,9 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
                           const Icon(Icons.cancel_outlined, size: 18, color: AppColors.coral),
                           const SizedBox(width: 10),
                           Text(
-                            session.isPaid ? 'Cancel & Refund' : 'Cancel Request',
+                            session.isPaid
+                                ? (status == 'accepted' ? 'Cancel Session & Refund' : 'Cancel & Refund')
+                                : (status == 'accepted' ? 'Cancel Session' : 'Cancel Request'),
                             style: const TextStyle(fontWeight: FontWeight.w700, color: AppColors.coral),
                           ),
                         ],
@@ -369,7 +475,18 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
                     itemBuilder: (context, index) {
                       final msg = sessionMessages[index];
                       final isMe = msg.senderId == appState.currentUserId;
-                      return _buildMessageBubble(msg, isMe);
+                      final myName = appState.currentUser?.displayName ?? 'You';
+                      final myAvatar = appState.currentUser?.avatarUrl;
+                      return _buildMessageBubble(
+                        msg,
+                        isMe,
+                        senderName: isMe ? myName : peerName,
+                        senderAvatar: isMe ? myAvatar : peerAvatar,
+                        peerName: peerName,
+                        peerAvatar: peerAvatar,
+                        peerId: peerId,
+                        showDeliveryStatus: index == lastMyMsgIndex,
+                      );
                     },
                   ),
           ),
@@ -432,7 +549,171 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
             ),
             child: SafeArea(
               top: false,
-              child: Row(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (_editingMessage != null) ...[
+                    Container(
+                      key: const Key('chat_editing_banner'),
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                      decoration: BoxDecoration(
+                        color: AppColors.amber.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: AppColors.amber.withValues(alpha: 0.45),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.edit_rounded, size: 16, color: AppColors.amberDark),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  'Editing message',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w800,
+                                    color: AppColors.amberDark,
+                                  ),
+                                ),
+                                Text(
+                                  _editingMessage!.body,
+                                  style: const TextStyle(fontSize: 12, color: AppColors.obsidian),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ],
+                            ),
+                          ),
+                          InkWell(
+                            key: const Key('chat_cancel_edit_btn'),
+                            borderRadius: BorderRadius.circular(12),
+                            onTap: () {
+                              _messageController.clear();
+                              setState(() => _editingMessage = null);
+                            },
+                            child: const Padding(
+                              padding: EdgeInsets.all(4),
+                              child: Icon(Icons.close_rounded, size: 16, color: AppColors.slate),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ] else if (_replyingTo != null) ...[
+                    Container(
+                      key: const Key('chat_replying_banner'),
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                      decoration: BoxDecoration(
+                        color: AppColors.blurple.withValues(alpha: 0.08),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: AppColors.blurple.withValues(alpha: 0.35),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.reply_rounded, size: 16, color: AppColors.blurple),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Replying to ${_replyingTo!.senderName ?? 'Peer'}',
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w800,
+                                    color: AppColors.blurple,
+                                  ),
+                                ),
+                                Text(
+                                  _replyingTo!.messageType == 'material'
+                                      ? '${_replyingTo!.attachmentType ?? 'Attachment'}: ${_replyingTo!.attachmentTitle ?? _replyingTo!.body}'
+                                      : _replyingTo!.body,
+                                  style: const TextStyle(fontSize: 12, color: AppColors.obsidian),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ],
+                            ),
+                          ),
+                          InkWell(
+                            key: const Key('chat_cancel_reply_btn'),
+                            borderRadius: BorderRadius.circular(12),
+                            onTap: () => setState(() => _replyingTo = null),
+                            child: const Padding(
+                              padding: EdgeInsets.all(4),
+                              child: Icon(Icons.close_rounded, size: 16, color: AppColors.slate),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  if (_stagedAttachment != null) ...[
+                    Container(
+                      key: const Key('chat_staged_attachment_chip'),
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                      decoration: BoxDecoration(
+                        color: AppColors.canvas,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: _colorForMaterialType(_stagedAttachment!.type).withValues(alpha: 0.45),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          if (_stagedAttachment!.type == 'Image' &&
+                              _stagedAttachment!.url.startsWith('data:image/'))
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(8),
+                              child: QuestionImageGallery.buildImageWidget(
+                                _stagedAttachment!.url,
+                                width: 36,
+                                height: 36,
+                                fit: BoxFit.cover,
+                              ),
+                            )
+                          else
+                            Icon(
+                              _iconForMaterialType(_stagedAttachment!.type),
+                              size: 18,
+                              color: _colorForMaterialType(_stagedAttachment!.type),
+                            ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '${_stagedAttachment!.fileName} · ${_stagedAttachment!.type}',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: AppColors.obsidian,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          InkWell(
+                            key: const Key('chat_clear_staged_attachment_btn'),
+                            borderRadius: BorderRadius.circular(12),
+                            onTap: () => setState(() => _stagedAttachment = null),
+                            child: const Padding(
+                              padding: EdgeInsets.all(4),
+                              child: Icon(Icons.close_rounded, size: 16, color: AppColors.slate),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  Row(
                 children: [
                   // Attach Study Material Button
                   IconButton(
@@ -492,6 +773,8 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
                   ),
                 ],
               ),
+                ],
+              ),
             ),
           ),
         ],
@@ -501,10 +784,17 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
 
   IconData _iconForMaterialType(String? type) {
     switch (type) {
+      case 'Image':
+        return Icons.image_rounded;
+      case 'PDF':
       case 'PDFs':
         return Icons.picture_as_pdf_rounded;
+      case 'Docs':
+        return Icons.description_rounded;
       case 'Slides':
         return Icons.slideshow_rounded;
+      case 'File':
+        return Icons.insert_drive_file_rounded;
       default:
         return Icons.article_rounded;
     }
@@ -512,19 +802,38 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
 
   Color _colorForMaterialType(String? type) {
     switch (type) {
+      case 'Image':
+        return AppColors.emeraldDark;
+      case 'PDF':
       case 'PDFs':
         return AppColors.coral;
+      case 'Docs':
+        return AppColors.blurple;
       case 'Slides':
         return AppColors.amberDark;
       default:
-        return AppColors.blurple;
+        return AppColors.slate;
     }
   }
 
-  void _downloadMaterial(String title) {
+  Future<void> _downloadMaterial(String title, [String? url]) async {
+    final downloadable =
+        url != null && (url.startsWith('data:') || url.startsWith('http://') || url.startsWith('https://'));
+    if (downloadable) {
+      final ok = await triggerFileDownload(url, title);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(ok ? '📥 Downloading "$title"...' : 'Unable to download "$title" on this platform.'),
+          backgroundColor: ok ? AppColors.emeraldDark : AppColors.coral,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('📥 Downloading "$title"...'),
+        content: Text('📥 "$title" is a local-only placeholder (no file data attached).'),
         backgroundColor: AppColors.blurple,
         behavior: SnackBarBehavior.floating,
       ),
@@ -603,7 +912,7 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
                         IconButton(
                           icon: const Icon(Icons.download_rounded, color: AppColors.blurple),
                           tooltip: 'Download',
-                          onPressed: () => _downloadMaterial(title),
+                          onPressed: () => _downloadMaterial(title, m.attachmentUrl),
                         ),
                       ],
                     ),
@@ -614,155 +923,697 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
     );
   }
 
-  void _openAttachMaterialSheet(AppState appState) {
-    showAqentraBottomSheet(
-      context: context,
-      title: 'Share Study Material',
-      child: _ChatAttachMaterialSheet(
-        onSubmit: (title, type, url) {
-          appState.sendChatMessage(
-            widget.sessionId,
-            'Shared study material: $title',
-            messageType: 'material',
-            attachmentTitle: title,
-            attachmentType: type,
-            attachmentUrl: url,
-          );
-          Navigator.of(context).pop();
-          if (mounted) {
-            XpRewardOverlay.show(
-              context,
-              xp: 25,
-              message: 'Study Material Shared!',
-            );
-          }
-          _scrollToBottom();
-        },
-      ),
-    );
+  static const Set<String> _videoExtensions = {
+    'mp4',
+    'mov',
+    'avi',
+    'mkv',
+    'webm',
+    'flv',
+    'wmv',
+    'm4v',
+    '3gp',
+  };
+
+  String _detectAttachmentType(String fileName) {
+    final lower = fileName.toLowerCase();
+    if (lower.endsWith('.png') ||
+        lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.gif') ||
+        lower.endsWith('.webp')) {
+      return 'Image';
+    }
+    if (lower.endsWith('.pdf')) return 'PDF';
+    if (lower.endsWith('.ppt') || lower.endsWith('.pptx')) return 'Slides';
+    if (lower.endsWith('.doc') ||
+        lower.endsWith('.docx') ||
+        lower.endsWith('.txt') ||
+        lower.endsWith('.md') ||
+        lower.endsWith('.rtf')) {
+      return 'Docs';
+    }
+    return 'File';
   }
 
-  Widget _buildMessageBubble(ChatMessage msg, bool isMe) {
-    final isCode = msg.messageType == 'code' || msg.body.contains('```');
-    final isMaterial = msg.messageType == 'material';
+  String _mimeForFileName(String fileName) {
+    final lower = fileName.toLowerCase();
+    if (lower.endsWith('.png')) return 'image/png';
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+    if (lower.endsWith('.gif')) return 'image/gif';
+    if (lower.endsWith('.webp')) return 'image/webp';
+    if (lower.endsWith('.pdf')) return 'application/pdf';
+    if (lower.endsWith('.doc')) return 'application/msword';
+    if (lower.endsWith('.docx')) {
+      return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    }
+    if (lower.endsWith('.ppt')) return 'application/vnd.ms-powerpoint';
+    if (lower.endsWith('.pptx')) {
+      return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+    }
+    if (lower.endsWith('.txt') || lower.endsWith('.md')) return 'text/plain';
+    return 'application/octet-stream';
+  }
 
-    if (isMaterial) {
-      final title = msg.attachmentTitle ?? msg.body;
-      final type = msg.attachmentType ?? 'Notes';
-      final accent = _colorForMaterialType(type);
-      return Align(
-        alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
+  Future<void> _openAttachMaterialSheet(AppState appState) async {
+    try {
+      String? pickedName;
+      String? pickedPath;
+      List<int>? pickedBytes;
+
+      if (widget.onPickAttachment != null) {
+        final picked = await widget.onPickAttachment!();
+        if (picked == null) return;
+        pickedName = picked.name;
+        pickedPath = picked.path;
+      } else {
+        final result = await FilePicker.pickFiles(
+          type: FileType.custom,
+          allowedExtensions: [
+            'png',
+            'jpg',
+            'jpeg',
+            'gif',
+            'webp',
+            'pdf',
+            'doc',
+            'docx',
+            'ppt',
+            'pptx',
+            'txt',
+            'md',
+          ],
+        );
+        if (!mounted || result.isEmpty) return;
+        final file = result.first;
+        pickedName = file.name;
+        pickedPath = kIsWeb ? null : file.path;
+        pickedBytes = await file.xFile.readAsBytes();
+      }
+
+      if (!mounted) return;
+      final fileName = pickedName;
+      if (fileName.isEmpty) return;
+      final dotIdx = fileName.lastIndexOf('.');
+      final ext = dotIdx != -1 ? fileName.substring(dotIdx + 1).toLowerCase() : '';
+      if (_videoExtensions.contains(ext)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Video attachments are not supported. Please choose an image, PDF, doc, or slides.',
+              style: TextStyle(color: Colors.white),
+            ),
+            backgroundColor: AppColors.coral,
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+        return;
+      }
+
+      final title = dotIdx > 0 ? fileName.substring(0, dotIdx) : fileName;
+      final type = _detectAttachmentType(fileName);
+      String url = pickedPath ?? 'local://$fileName';
+      if (widget.onPickAttachment == null &&
+          (pickedBytes == null || pickedBytes.isEmpty)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Unable to read file bytes. Please try another file.',
+              style: TextStyle(color: Colors.white),
+            ),
+            backgroundColor: AppColors.coral,
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+        return;
+      }
+      if (pickedBytes != null && pickedBytes.isNotEmpty) {
+        if (pickedBytes.length > 5 * 1024 * 1024) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'File exceeds 5 MB limit. Please choose a smaller file.',
+                style: TextStyle(color: Colors.white),
+              ),
+              backgroundColor: AppColors.coral,
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+          return;
+        }
+        final mime = _mimeForFileName(fileName);
+        url = 'data:$mime;base64,${base64Encode(pickedBytes)}';
+      }
+
+      setState(() {
+        _stagedAttachment = (
+          title: title,
+          type: type,
+          url: url,
+          fileName: fileName,
+        );
+      });
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Unable to open device file picker.',
+            style: TextStyle(color: Colors.white),
+          ),
+          backgroundColor: AppColors.coral,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
+  }
+
+  Widget _buildMessageBubble(
+    ChatMessage msg,
+    bool isMe, {
+    String senderName = 'Peer',
+    String? senderAvatar,
+    String peerName = 'Peer',
+    String? peerAvatar,
+    String? peerId,
+    bool showDeliveryStatus = false,
+  }) {
+    if (msg.messageType == 'system') {
+      return Center(
         child: Container(
           key: Key('chat_bubble_${msg.id}'),
-          constraints: BoxConstraints(
-            maxWidth: MediaQuery.of(context).size.width * 0.80,
-          ),
           margin: const EdgeInsets.symmetric(vertical: 6),
-          padding: const EdgeInsets.all(12),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
           decoration: BoxDecoration(
-            color: AppColors.cardBg,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: accent.withValues(alpha: 0.45), width: 1.5),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.04),
-                blurRadius: 6,
-                offset: const Offset(0, 2),
-              ),
-            ],
+            color: AppColors.emerald.withValues(alpha: 0.12),
+            borderRadius: BorderRadius.circular(12),
           ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: accent.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Icon(_iconForMaterialType(type), color: accent, size: 22),
-              ),
-              const SizedBox(width: 10),
-              Flexible(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      type.toUpperCase(),
-                      style: AppTypography.labelPill.copyWith(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w800,
-                        color: accent,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      title,
-                      style: AppTypography.titleMedium.copyWith(fontSize: 13),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 6),
-              IconButton(
-                icon: const Icon(Icons.download_rounded, color: AppColors.blurple, size: 20),
-                tooltip: 'Download Material',
-                onPressed: () => _downloadMaterial(title),
-              ),
-            ],
+          child: Text(
+            msg.body,
+            style: const TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              color: AppColors.emeraldDark,
+            ),
           ),
         ),
       );
     }
 
-    return Align(
-      alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
-      child: Container(
-        key: Key('chat_bubble_${msg.id}'),
-        constraints: BoxConstraints(
-          maxWidth: MediaQuery.of(context).size.width * 0.78,
-        ),
-        margin: const EdgeInsets.symmetric(vertical: 4),
-        padding: isCode ? const EdgeInsets.all(8) : const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        decoration: BoxDecoration(
-          color: isMe ? AppColors.blurple : AppColors.cardBg,
-          borderRadius: BorderRadius.only(
-            topLeft: const Radius.circular(16),
-            topRight: const Radius.circular(16),
-            bottomLeft: isMe ? const Radius.circular(16) : const Radius.circular(4),
-            bottomRight: isMe ? const Radius.circular(4) : const Radius.circular(16),
+    final isCode = msg.messageType == 'code' || msg.body.contains('```');
+    final isMaterial = msg.messageType == 'material';
+    final avatarWidget = Padding(
+      padding: EdgeInsets.only(
+        left: isMe ? 8 : 0,
+        right: isMe ? 0 : 8,
+        bottom: 4,
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: !isMe && peerId != null ? () => _openPeerProfile(peerId) : null,
+        child: AqentraAvatar(
+          name: senderName,
+          imageUrl: AqentraScope.of(context).avatarForUser(
+            msg.senderId,
+            fallback: senderAvatar,
           ),
-          border: isMe
-              ? null
-              : Border.all(color: AppColors.slateLight, width: 1),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.04),
-              blurRadius: 4,
-              offset: const Offset(0, 2),
+          radius: 13,
+          equippedCosmetic: AqentraScope.of(context).cosmeticForUser(msg.senderId),
+        ),
+      ),
+    );
+
+    Widget buildQuotedReply(bool onDarkBubble) {
+      if (msg.replyToBody == null || msg.replyToBody!.isEmpty) {
+        return const SizedBox.shrink();
+      }
+      return Container(
+        margin: const EdgeInsets.only(bottom: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+        decoration: BoxDecoration(
+          color: onDarkBubble
+              ? Colors.white.withValues(alpha: 0.16)
+              : AppColors.canvas,
+          borderRadius: BorderRadius.circular(8),
+          border: Border(
+            left: BorderSide(
+              color: onDarkBubble ? Colors.white : AppColors.blurple,
+              width: 3,
+            ),
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              msg.replyToSenderName ?? 'Peer',
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w800,
+                color: onDarkBubble ? Colors.white : AppColors.blurple,
+              ),
+            ),
+            const SizedBox(height: 1),
+            Text(
+              msg.replyToBody!,
+              style: TextStyle(
+                fontSize: 11.5,
+                color: onDarkBubble
+                    ? Colors.white.withValues(alpha: 0.9)
+                    : AppColors.slate,
+              ),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
             ),
           ],
         ),
-        child: Column(
-          crossAxisAlignment: isMe ? CrossAxisAlignment.end : CrossAxisAlignment.start,
-          children: [
-            if (isCode)
-              CodeBlock(code: msg.body)
-            else
-              Text(
-                msg.body,
-                style: TextStyle(
-                  fontFamily: AppTypography.fontFamily,
-                  fontSize: 14,
-                  height: 1.35,
-                  color: isMe ? Colors.white : AppColors.obsidian,
-                ),
-              ),
-          ],
+      );
+    }
+
+    Widget buildActionButton() {
+      return PopupMenuButton<String>(
+        padding: EdgeInsets.zero,
+        iconSize: 16,
+        tooltip: 'Message actions',
+        icon: Icon(
+          Icons.more_vert_rounded,
+          size: 16,
+          color: AppColors.slate.withValues(alpha: 0.65),
         ),
+        onSelected: (val) {
+          if (val == 'reply') {
+            setState(() {
+              _editingMessage = null;
+              _replyingTo = msg.copyWith(senderName: senderName);
+            });
+          } else if (val == 'edit') {
+            setState(() {
+              _replyingTo = null;
+              _editingMessage = msg;
+              _messageController.text = msg.body;
+            });
+          } else if (val == 'helpful') {
+            final ok = AqentraScope.of(context).markAttachmentHelpful(msg.id);
+            if (ok && context.mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    '🎉 Marked helpful! +20 XP & +5 pts awarded to $senderName.',
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                  backgroundColor: AppColors.emeraldDark,
+                  behavior: SnackBarBehavior.floating,
+                ),
+              );
+            }
+          }
+        },
+        itemBuilder: (_) => [
+          const PopupMenuItem(
+            value: 'reply',
+            child: Row(
+              children: [
+                Icon(Icons.reply_rounded, size: 16, color: AppColors.blurple),
+                SizedBox(width: 8),
+                Text('Reply'),
+              ],
+            ),
+          ),
+          if (isMe && !isMaterial)
+            const PopupMenuItem(
+              value: 'edit',
+              child: Row(
+                children: [
+                  Icon(Icons.edit_outlined, size: 16, color: AppColors.amberDark),
+                  SizedBox(width: 8),
+                  Text('Edit'),
+                ],
+              ),
+            ),
+          if (!isMe && isMaterial && !msg.isHelpful)
+            const PopupMenuItem(
+              value: 'helpful',
+              child: Row(
+                children: [
+                  Icon(Icons.thumb_up_outlined, size: 16, color: AppColors.emeraldDark),
+                  SizedBox(width: 8),
+                  Text('Mark Helpful (+20 XP)'),
+                ],
+              ),
+            ),
+        ],
+      );
+    }
+
+    if (isMaterial) {
+      final title = msg.attachmentTitle ?? msg.body;
+      final type = msg.attachmentType ?? _detectAttachmentType(title);
+      final accent = _colorForMaterialType(type);
+      final url = msg.attachmentUrl;
+      final isImage = type == 'Image' ||
+          (url != null && url.startsWith('data:image/')) ||
+          _detectAttachmentType(title) == 'Image';
+      final hasRenderableImage = isImage &&
+          url != null &&
+          (url.startsWith('data:image/') ||
+              url.startsWith('http://') ||
+              url.startsWith('https://'));
+
+      final attachmentCard = hasRenderableImage
+          ? Container(
+              key: Key('chat_bubble_${msg.id}'),
+              constraints: BoxConstraints(
+                maxWidth: MediaQuery.of(context).size.width * 0.72,
+              ),
+              margin: const EdgeInsets.symmetric(vertical: 6),
+              child: Column(
+                crossAxisAlignment: isMe ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  buildQuotedReply(false),
+                  GestureDetector(
+                    onTap: () => QuestionImageGallery.openLightbox(context, [url]),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(16),
+                      child: Stack(
+                        children: [
+                          ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxWidth: MediaQuery.of(context).size.width * 0.72,
+                              maxHeight: 320,
+                            ),
+                            child: QuestionImageGallery.buildImageWidget(
+                              url,
+                              fit: BoxFit.contain,
+                            ),
+                          ),
+                          Positioned(
+                            left: 8,
+                            bottom: 8,
+                            child: Material(
+                              color: Colors.black.withValues(alpha: 0.6),
+                              shape: const CircleBorder(),
+                              child: InkWell(
+                                key: Key('chat_download_${msg.id}'),
+                                customBorder: const CircleBorder(),
+                                onTap: () => _downloadMaterial(title, url),
+                                child: const Padding(
+                                  padding: EdgeInsets.all(6),
+                                  child: Icon(
+                                    Icons.download_rounded,
+                                    color: Colors.white,
+                                    size: 16,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (msg.isHelpful) ...[
+                    const SizedBox(height: 6),
+                    Container(
+                      key: Key('chat_helpful_badge_${msg.id}'),
+                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: AppColors.emerald.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: AppColors.emerald.withValues(alpha: 0.35),
+                        ),
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.thumb_up_rounded, size: 12, color: AppColors.emeraldDark),
+                          SizedBox(width: 5),
+                          Text(
+                            'Helpful · +20 XP & +5 pts awarded',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.emeraldDark,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            )
+          : Container(
+              key: Key('chat_bubble_${msg.id}'),
+              constraints: BoxConstraints(
+                maxWidth: MediaQuery.of(context).size.width * 0.76,
+              ),
+              margin: const EdgeInsets.symmetric(vertical: 6),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: AppColors.cardBg,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: accent.withValues(alpha: 0.45), width: 1.5),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.04),
+                    blurRadius: 6,
+                    offset: const Offset(0, 2),
+                  ),
+                ],
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  buildQuotedReply(false),
+                  if (isImage) ...[
+                    Container(
+                      width: double.infinity,
+                      height: 110,
+                      decoration: BoxDecoration(
+                        color: AppColors.canvas,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: AppColors.slateLight),
+                      ),
+                      alignment: Alignment.center,
+                      child: const Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.broken_image_outlined, color: AppColors.slate, size: 26),
+                          SizedBox(height: 4),
+                          Text(
+                            'Image preview unavailable',
+                            style: TextStyle(fontSize: 11, color: AppColors.slate),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: accent.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Icon(_iconForMaterialType(type), color: accent, size: 20),
+                      ),
+                      const SizedBox(width: 10),
+                      Flexible(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              type.toUpperCase(),
+                              style: AppTypography.labelPill.copyWith(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w800,
+                                color: accent,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              title,
+                              style: AppTypography.titleMedium.copyWith(fontSize: 13),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      IconButton(
+                        key: Key('chat_download_${msg.id}'),
+                        icon: const Icon(Icons.download_rounded, color: AppColors.blurple, size: 20),
+                        tooltip: 'Download $type',
+                        onPressed: () => _downloadMaterial(title, url),
+                      ),
+                    ],
+                  ),
+                  if (msg.isHelpful) ...[
+                    const SizedBox(height: 8),
+                    Container(
+                      key: Key('chat_helpful_badge_${msg.id}'),
+                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: AppColors.emerald.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: AppColors.emerald.withValues(alpha: 0.35),
+                        ),
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.thumb_up_rounded, size: 12, color: AppColors.emeraldDark),
+                          SizedBox(width: 5),
+                          Text(
+                            'Helpful · +20 XP & +5 pts awarded',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.emeraldDark,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            );
+
+      return Row(
+        mainAxisAlignment: isMe ? MainAxisAlignment.end : MainAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: isMe
+            ? [buildActionButton(), attachmentCard, avatarWidget]
+            : [avatarWidget, attachmentCard, buildActionButton()],
+      );
+    }
+
+    final bubble = Container(
+      key: Key('chat_bubble_${msg.id}'),
+      constraints: BoxConstraints(
+        maxWidth: MediaQuery.of(context).size.width * 0.68,
       ),
+      margin: const EdgeInsets.symmetric(vertical: 4),
+      padding: isCode ? const EdgeInsets.all(8) : const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: isMe ? AppColors.blurple : AppColors.cardBg,
+        borderRadius: BorderRadius.only(
+          topLeft: const Radius.circular(16),
+          topRight: const Radius.circular(16),
+          bottomLeft: isMe ? const Radius.circular(16) : const Radius.circular(4),
+          bottomRight: isMe ? const Radius.circular(4) : const Radius.circular(16),
+        ),
+        border: isMe
+            ? null
+            : Border.all(color: AppColors.slateLight, width: 1),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.04),
+            blurRadius: 4,
+            offset: const Offset(0, 2),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: isMe ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+        children: [
+          buildQuotedReply(isMe),
+          if (isCode)
+            CodeBlock(code: msg.body)
+          else
+            Text(
+              msg.body,
+              style: TextStyle(
+                fontFamily: AppTypography.fontFamily,
+                fontSize: 14,
+                height: 1.35,
+                color: isMe ? Colors.white : AppColors.obsidian,
+              ),
+            ),
+          if (msg.isEdited) ...[
+            const SizedBox(height: 3),
+            Text(
+              'Edited',
+              key: Key('chat_edited_label_${msg.id}'),
+              style: TextStyle(
+                fontSize: 10,
+                fontStyle: FontStyle.italic,
+                color: isMe
+                    ? Colors.white.withValues(alpha: 0.78)
+                    : AppColors.slate,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+
+    final row = Row(
+      mainAxisAlignment: isMe ? MainAxisAlignment.end : MainAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: isMe
+          ? [buildActionButton(), bubble, avatarWidget]
+          : [avatarWidget, bubble, buildActionButton()],
+    );
+
+    if (!isMe || !showDeliveryStatus) return row;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: [
+        row,
+        Padding(
+          padding: const EdgeInsets.only(right: 34, top: 2, bottom: 4),
+          child: Row(
+            key: const Key('chat_delivery_status_row'),
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (msg.status == 'seen') ...[
+                AqentraAvatar(
+                  name: peerName,
+                  imageUrl: peerAvatar,
+                  radius: 7,
+                ),
+                const SizedBox(width: 4),
+                const Text(
+                  'Seen',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.slate,
+                  ),
+                ),
+              ] else ...[
+                Icon(
+                  msg.status == 'delivered'
+                      ? Icons.done_all_rounded
+                      : Icons.check_rounded,
+                  size: 13,
+                  color: AppColors.slate,
+                ),
+                const SizedBox(width: 3),
+                Text(
+                  msg.status == 'delivered' ? 'Delivered' : 'Sent',
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.slate,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
     );
   }
 
@@ -771,12 +1622,17 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
     TutoringSession session,
     bool isStudent,
   ) async {
+    final notStartedYet = DateTime.now().isBefore(session.scheduledAt);
+    final scheduleNote = notStartedYet
+        ? '\n\nNote: This session is scheduled for ${formatAqWeekday(session.scheduledAt)}, ${formatAqShortDate(session.scheduledAt)} · ${formatAqSessionRange(session.scheduledAt, session.durationMinutes)} and has not started yet.'
+        : '';
     final confirmed = await showAqentraConfirmDialog(
       context: context,
       title: 'Mark Session as Completed?',
-      message: session.isPaid
-          ? 'This will release the ₱${session.totalAmount.toStringAsFixed(0)} escrow payout to ${session.tutorName} and cannot be undone.'
-          : 'This will mark your tutoring session with ${session.tutorName} as completed.',
+      message: (session.isPaid
+              ? 'This will release the ₱${session.totalAmount.toStringAsFixed(0)} escrow payout to ${session.tutorName} and cannot be undone.'
+              : 'This will mark your tutoring session with ${session.tutorName} as completed.') +
+          scheduleNote,
       confirmLabel: 'Confirm ✓',
       cancelLabel: 'Cancel',
     );
@@ -811,15 +1667,20 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
   Future<void> _confirmAndCancelSession(
     AppState appState,
     TutoringSession session,
+    bool isStudent,
   ) async {
+    final isAccepted = session.status.toLowerCase() == 'accepted';
+    final refundMsg = isStudent
+        ? 'refund ₱${session.totalAmount.toStringAsFixed(0)} back to your wallet.'
+        : 'refund ₱${session.totalAmount.toStringAsFixed(0)} back to ${session.studentName}.';
     final confirmed = await showAqentraConfirmDialog(
       context: context,
-      title: 'Cancel Tutoring Request?',
+      title: isAccepted ? 'Cancel Tutoring Session?' : 'Cancel Tutoring Request?',
       message: session.isPaid
-          ? 'This will cancel your request and refund ₱${session.totalAmount.toStringAsFixed(0)} back to your wallet.'
-          : 'This will cancel your tutoring request with ${session.tutorName}.',
-      confirmLabel: 'Cancel Request',
-      cancelLabel: 'Keep Request',
+          ? 'This will cancel the ${isAccepted ? 'scheduled session' : 'request'} and $refundMsg'
+          : 'This will cancel the tutoring ${isAccepted ? 'session' : 'request'}.',
+      confirmLabel: isAccepted ? 'Cancel Session' : 'Cancel Request',
+      cancelLabel: isAccepted ? 'Keep Session' : 'Keep Request',
       isDestructive: true,
     );
     if (confirmed != true || !mounted) return;
@@ -1088,165 +1949,16 @@ class _TutoringChatScreenState extends State<TutoringChatScreen> {
                 ),
               ),
             ),
+          ] else if (isStudent && status == 'pending') ...[
+            Text(
+              'Pending',
+              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: mutedText),
+            ),
           ] else
             Text(
               'Closed',
               style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: mutedText),
             ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ChatAttachMaterialSheet extends StatefulWidget {
-  final void Function(String title, String type, String url) onSubmit;
-
-  const _ChatAttachMaterialSheet({required this.onSubmit});
-
-  @override
-  State<_ChatAttachMaterialSheet> createState() => _ChatAttachMaterialSheetState();
-}
-
-class _ChatAttachMaterialSheetState extends State<_ChatAttachMaterialSheet> {
-  final TextEditingController _titleController = TextEditingController();
-  final TextEditingController _urlController = TextEditingController(
-    text: 'https://umindanao.edu.ph/files/session-notes.pdf',
-  );
-  String _selectedType = 'PDFs';
-  String? _error;
-
-  String? _pickedFileName;
-
-  @override
-  void dispose() {
-    _titleController.dispose();
-    _urlController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _pickLocalFile() async {
-    try {
-      final result = await FilePicker.pickFiles(
-        type: FileType.custom,
-        allowedExtensions: ['pdf', 'doc', 'docx', 'ppt', 'pptx', 'txt', 'png', 'jpg', 'jpeg'],
-      );
-      if (result.isNotEmpty) {
-        final file = result.first;
-        if (!mounted) return;
-        setState(() {
-          _pickedFileName = file.name;
-          if (_titleController.text.trim().isEmpty) {
-            final dotIdx = file.name.lastIndexOf('.');
-            _titleController.text = dotIdx > 0 ? file.name.substring(0, dotIdx) : file.name;
-          }
-          _urlController.text = file.path ?? 'local://${file.name}';
-          _error = null;
-        });
-      }
-    } catch (_) {
-      if (!mounted) return;
-      setState(() => _error = 'Unable to open device file picker.');
-    }
-  }
-
-  void _submit() {
-    final title = _titleController.text.trim();
-    if (title.length < 4) {
-      setState(() => _error = 'Title must be at least 4 characters');
-      return;
-    }
-    widget.onSubmit(title, _selectedType, _urlController.text.trim());
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return SingleChildScrollView(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          OutlinedButton.icon(
-            key: const Key('chat_pick_local_file_btn'),
-            onPressed: _pickLocalFile,
-            icon: const Icon(Icons.upload_file_rounded, size: 18),
-            label: Text(
-              _pickedFileName != null ? 'Selected: $_pickedFileName' : 'Choose File from Device',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-            style: OutlinedButton.styleFrom(
-              foregroundColor: AppColors.blurple,
-              side: BorderSide(color: AppColors.blurple.withValues(alpha: 0.4)),
-              padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 14),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-            ),
-          ),
-          const SizedBox(height: 14),
-          AqentraTextField(
-            label: 'Material Title *',
-            hint: 'e.g. Midterm Graph Algorithms Cheat Sheet',
-            controller: _titleController,
-          ),
-          const SizedBox(height: 14),
-          Text(
-            'Material Type *',
-            style: AppTypography.titleMedium.copyWith(fontSize: 14),
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: ['Notes', 'PDFs', 'Slides'].map((type) {
-              final isSel = _selectedType == type;
-              return Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: ChoiceChip(
-                  key: Key('chat_material_type_$type'),
-                  label: Text(type),
-                  selected: isSel,
-                  selectedColor: AppColors.blurple,
-                  backgroundColor: AppColors.canvas,
-                  labelStyle: TextStyle(
-                    fontFamily: AppTypography.fontFamily,
-                    fontSize: 13,
-                    fontWeight: isSel ? FontWeight.w600 : FontWeight.normal,
-                    color: isSel ? Colors.white : AppColors.obsidian,
-                  ),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    side: BorderSide(
-                      color: isSel ? AppColors.blurple : AppColors.slateLight,
-                    ),
-                  ),
-                  onSelected: (val) {
-                    if (val) setState(() => _selectedType = type);
-                  },
-                ),
-              );
-            }).toList(),
-          ),
-          const SizedBox(height: 14),
-          AqentraTextField(
-            label: 'File Link / URL',
-            hint: 'https://umindanao.edu.ph/files/session-notes.pdf',
-            controller: _urlController,
-          ),
-          if (_error != null) ...[
-            const SizedBox(height: 6),
-            Text(
-              _error!,
-              style: AppTypography.bodySmall.copyWith(
-                color: AppColors.coral,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ],
-          const SizedBox(height: 18),
-          AqentraButton(
-            label: 'Share in Chat (+25 XP) →',
-            variant: ButtonVariant.primary,
-            isFullWidth: true,
-            onPressed: _submit,
-          ),
         ],
       ),
     );

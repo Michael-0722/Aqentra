@@ -14,6 +14,7 @@ import '../../core/widgets/xp_reward_overlay.dart';
 import '../../models/answer_model.dart';
 import '../../models/question_model.dart';
 import '../../state/app_state.dart';
+import '../profile/public_profile_screen.dart';
 
 enum AnswerFilter {
   mostRelevant,
@@ -51,7 +52,9 @@ class _QuestionDetailScreenState extends State<QuestionDetailScreen> {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      AqentraScope.of(context).incrementQuestionView(widget.questionId);
+      final appState = AqentraScope.of(context);
+      appState.incrementQuestionView(widget.questionId);
+      appState.loadAnswersForQuestion(widget.questionId);
     });
   }
 
@@ -599,33 +602,61 @@ class _QuestionDetailScreenState extends State<QuestionDetailScreen> {
                           // Author Row
                           Row(
                             children: [
-                              AqentraAvatar(
-                                imageUrl: question.authorAvatar,
-                                name: question.authorName,
-                                radius: 18,
-                              ),
-                              const SizedBox(width: 10),
                               Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Row(
-                                      children: [
-                                        Text(
-                                          question.authorName,
-                                          style: AppTypography.titleMedium.copyWith(fontSize: 14, color: primaryTextColor),
+                                child: InkWell(
+                                  borderRadius: BorderRadius.circular(12),
+                                  onTap: !question.isAnonymous && question.authorId.isNotEmpty
+                                      ? () {
+                                          Navigator.of(context).push(
+                                            MaterialPageRoute(
+                                              builder: (_) => PublicProfileScreen(
+                                                userId: question.authorId,
+                                              ),
+                                            ),
+                                          );
+                                        }
+                                      : null,
+                                  child: Row(
+                                    children: [
+                                      AqentraAvatar(
+                                        imageUrl: question.isAnonymous
+                                            ? null
+                                            : appState.avatarForUser(
+                                                question.authorId,
+                                                fallback: question.authorAvatar,
+                                              ),
+                                        name: question.authorName,
+                                        radius: 18,
+                                        equippedCosmetic: question.isAnonymous
+                                            ? null
+                                            : appState.cosmeticForUser(question.authorId),
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                Text(
+                                                  question.authorName,
+                                                  style: AppTypography.titleMedium.copyWith(fontSize: 14, color: primaryTextColor),
+                                                ),
+                                                if (question.authorVerified) ...[
+                                                  const SizedBox(width: 4),
+                                                  const VerifiedBadge(size: 14),
+                                                ],
+                                              ],
+                                            ),
+                                            Text(
+                                              question.academicLevel ?? 'Student',
+                                              style: AppTypography.bodySmall.copyWith(fontSize: 11, color: mutedTextColor),
+                                            ),
+                                          ],
                                         ),
-                                        if (question.authorVerified) ...[
-                                          const SizedBox(width: 4),
-                                          const VerifiedBadge(size: 14),
-                                        ],
-                                      ],
-                                    ),
-                                    Text(
-                                      question.academicLevel ?? 'Student',
-                                      style: AppTypography.bodySmall.copyWith(fontSize: 11, color: mutedTextColor),
-                                    ),
-                                  ],
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               ),
                               SubjectPill(
@@ -1051,24 +1082,61 @@ class _QuestionDetailScreenState extends State<QuestionDetailScreen> {
           // Author & Best Badge Row
           Row(
             children: [
-              AqentraAvatar(
-                imageUrl: answer.authorAvatar,
-                name: answer.authorName,
-                radius: 16,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
+              InkWell(
+                borderRadius: BorderRadius.circular(12),
+                onTap: answer.authorId.isNotEmpty
+                    ? () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => PublicProfileScreen(
+                              userId: answer.authorId,
+                            ),
+                          ),
+                        );
+                      }
+                    : null,
                 child: Row(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(
-                      answer.authorName,
-                      style: AppTypography.titleMedium.copyWith(fontSize: 14, color: primaryTextColor),
+                    AqentraAvatar(
+                      imageUrl: appState.avatarForUser(
+                        answer.authorId,
+                        fallback: answer.authorAvatar,
+                      ),
+                      name: answer.authorName,
+                      radius: 16,
+                      equippedCosmetic: appState.cosmeticForUser(answer.authorId),
                     ),
-                    if (answer.authorVerified) ...[
-                      const SizedBox(width: 4),
-                      const VerifiedBadge(size: 14),
-                    ],
+                    const SizedBox(width: 10),
                   ],
+                ),
+              ),
+              Expanded(
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: answer.authorId.isNotEmpty
+                      ? () {
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => PublicProfileScreen(
+                                userId: answer.authorId,
+                              ),
+                            ),
+                          );
+                        }
+                      : null,
+                  child: Row(
+                    children: [
+                      Text(
+                        answer.authorName,
+                        style: AppTypography.titleMedium.copyWith(fontSize: 14, color: primaryTextColor),
+                      ),
+                      if (answer.authorVerified) ...[
+                        const SizedBox(width: 4),
+                        const VerifiedBadge(size: 14),
+                      ],
+                    ],
+                  ),
                 ),
               ),
               if (answer.isBest)
@@ -1490,6 +1558,7 @@ class _QuestionDetailScreenState extends State<QuestionDetailScreen> {
                         name: appState.currentUser?.displayName ?? 'Me',
                         imageUrl: appState.currentUser?.avatarUrl,
                         radius: 12,
+                        equippedCosmetic: appState.currentUser?.equippedCosmetic,
                       ),
                       const SizedBox(width: 8),
                       Expanded(

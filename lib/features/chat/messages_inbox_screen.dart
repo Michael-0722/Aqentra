@@ -87,7 +87,7 @@ class _MessagesInboxScreenState extends State<MessagesInboxScreen> {
     final mutedTextColor = isDark ? AppColors.darkTextMuted : AppColors.slate;
 
     // Filter user's tutoring sessions
-    final userSessions = appState.userSessions.where((session) {
+    final filtered = appState.userSessions.where((session) {
       final isStudent = appState.currentUserId == session.studentId;
       final peerName = isStudent ? (session.tutorName ?? 'Tutor') : (session.studentName ?? 'Student');
 
@@ -110,6 +110,42 @@ class _MessagesInboxScreenState extends State<MessagesInboxScreen> {
 
       return true;
     }).toList();
+
+    // Keep 1 chat thread per peer under All/Active (prefer accepted -> pending -> latest)
+    final List<TutoringSession> userSessions;
+    if (_selectedFilter == 'Completed') {
+      userSessions = filtered;
+    } else {
+      int rankStatus(String st) {
+        switch (st.toLowerCase()) {
+          case 'accepted':
+            return 3;
+          case 'pending':
+            return 2;
+          case 'completed':
+            return 1;
+          default:
+            return 0;
+        }
+      }
+
+      final byPeer = <String, TutoringSession>{};
+      for (final s in filtered) {
+        final isStudent = appState.currentUserId == s.studentId;
+        final peerId = isStudent ? s.tutorId : s.studentId;
+        final existing = byPeer[peerId];
+        if (existing == null) {
+          byPeer[peerId] = s;
+        } else {
+          final rNew = rankStatus(s.status);
+          final rOld = rankStatus(existing.status);
+          if (rNew > rOld || (rNew == rOld && s.scheduledAt.isAfter(existing.scheduledAt))) {
+            byPeer[peerId] = s;
+          }
+        }
+      }
+      userSessions = byPeer.values.toList();
+    }
 
     return Scaffold(
       backgroundColor: isDark ? AppColors.darkCanvas : AppColors.canvas,
@@ -299,11 +335,16 @@ class _MessagesInboxScreenState extends State<MessagesInboxScreen> {
     required Color mutedTextColor,
   }) {
     final isStudent = appState.currentUserId == session.studentId;
+    final peerId = isStudent ? session.tutorId : session.studentId;
     final peerName = isStudent ? (session.tutorName ?? 'Tutor') : (session.studentName ?? 'Student');
-    final peerAvatar = isStudent ? session.tutorAvatar : session.studentAvatar;
+    final peerAvatar = appState.avatarForUser(
+      peerId,
+      fallback: isStudent ? session.tutorAvatar : session.studentAvatar,
+    );
     final lastMessage = appState.getLastMessageForSession(session.id);
     final unreadCount = appState.getUnreadCountForSession(session.id);
-    final isActive = session.status.toLowerCase() == 'accepted';
+    final isActive = appState.isPeerOnline(session.id, peerId) ||
+        session.status.toLowerCase() == 'accepted';
 
     return HoverCard(
       child: InkWell(
@@ -335,6 +376,9 @@ class _MessagesInboxScreenState extends State<MessagesInboxScreen> {
                     imageUrl: peerAvatar,
                     name: peerName,
                     radius: 24,
+                    equippedCosmetic: appState.cosmeticForUser(
+                      isStudent ? session.tutorId : session.studentId,
+                    ),
                   ),
                   if (isActive)
                     Positioned(
@@ -456,6 +500,10 @@ class _MessagesInboxScreenState extends State<MessagesInboxScreen> {
                               if (lastMessage?.messageType == 'code') ...[
                                 const Icon(Icons.code_rounded, size: 15, color: AppColors.blurple),
                                 const SizedBox(width: 4),
+                              ] else if (lastMessage?.messageType == 'material' &&
+                                  lastMessage?.attachmentType == 'Image') ...[
+                                const Icon(Icons.image_rounded, size: 15, color: AppColors.emerald),
+                                const SizedBox(width: 4),
                               ] else if (lastMessage?.messageType == 'material') ...[
                                 const Icon(Icons.attach_file_rounded, size: 15, color: AppColors.emerald),
                                 const SizedBox(width: 4),
@@ -466,7 +514,9 @@ class _MessagesInboxScreenState extends State<MessagesInboxScreen> {
                                       ? (lastMessage.messageType == 'code'
                                           ? 'Shared code snippet'
                                           : (lastMessage.messageType == 'material'
-                                              ? (lastMessage.attachmentTitle ?? 'Shared study material')
+                                              ? (lastMessage.attachmentType == 'Image'
+                                                  ? 'Sent an image'
+                                                  : (lastMessage.attachmentTitle ?? 'Shared study material'))
                                               : lastMessage.body))
                                       : session.description,
                                   style: AppTypography.bodyMedium.copyWith(

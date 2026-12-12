@@ -155,6 +155,7 @@ class _RequestTutoringSheetState extends State<RequestTutoringSheet> {
                   radius: 22,
                   showOnlineDot: true,
                   isOnline: widget.tutor.isOnline,
+                  equippedCosmetic: widget.tutor.equippedCosmetic,
                 ),
                 const SizedBox(width: 12),
                 Expanded(

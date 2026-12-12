@@ -115,15 +115,27 @@ void main() {
       Navigator.of(tester.element(find.text('Session Study Materials (1)'))).pop();
       await tester.pumpAndSettle();
 
-      // Open Attach Material sheet and share a new resource
+      // Attach Material directly via device file picker -> staged chip -> Send
+      await tester.pumpWidget(
+        AqentraScope(
+          notifier: appState,
+          child: MaterialApp(
+            home: TutoringChatScreen(
+              sessionId: 'session_1',
+              onPickAttachment: () async => (
+                name: 'Dynamic Programming Notes.pdf',
+                path: '/tmp/Dynamic Programming Notes.pdf',
+              ),
+            ),
+          ),
+        ),
+      );
+
       await tester.tap(find.byKey(const Key('chat_attach_material_button')));
       await tester.pumpAndSettle();
+      expect(find.byKey(const Key('chat_staged_attachment_chip')), findsOneWidget);
 
-      await tester.enterText(
-        find.descendant(of: find.byType(BottomSheet), matching: find.byType(TextField)).first,
-        'Dynamic Programming Notes',
-      );
-      await tester.tap(find.text('Share in Chat (+25 XP) →'));
+      await tester.tap(find.byKey(const Key('chat_send_button')));
       await tester.pumpAndSettle();
 
       expect(find.text('Dynamic Programming Notes'), findsOneWidget);

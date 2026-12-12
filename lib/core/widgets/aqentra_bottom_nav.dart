@@ -62,8 +62,8 @@ class AqentraBottomNav extends StatelessWidget {
                 child: _buildNavItem(
                   index: 1,
                   label: 'Feed',
-                  icon: Icons.dynamic_feed_outlined,
-                  activeIcon: Icons.dynamic_feed_rounded,
+                  icon: Icons.forum_outlined,
+                  activeIcon: Icons.forum_rounded,
                   isDark: isDark,
                 ),
               ),

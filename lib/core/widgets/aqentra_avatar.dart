@@ -98,19 +98,63 @@ class AqentraAvatar extends StatelessWidget {
     final bgColor = _getBackgroundColor(name);
     final hasGoldFrame = equippedCosmetic == 'item_deans_list_frame';
     final hasGradCap = equippedCosmetic == 'item_archie_grad_cap';
+    final hasCyberAura = equippedCosmetic == 'item_cyber_aura';
+    final hasEmeraldLaurel = equippedCosmetic == 'item_emerald_laurel';
 
     Widget avatarContent = _buildImage(diameter, initials, bgColor);
 
     if (hasGoldFrame) {
       avatarContent = Container(
-        padding: const EdgeInsets.all(2),
+        padding: const EdgeInsets.all(2.5),
         decoration: BoxDecoration(
           shape: BoxShape.circle,
-          border: Border.all(color: AppColors.amber, width: 2),
+          gradient: const LinearGradient(
+            colors: [Color(0xFFFDE047), Color(0xFFF59E0B), Color(0xFFD97706)],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          ),
           boxShadow: [
             BoxShadow(
-              color: AppColors.amber.withValues(alpha: 0.35),
-              blurRadius: 6,
+              color: AppColors.amber.withValues(alpha: 0.45),
+              blurRadius: 8,
+            ),
+          ],
+        ),
+        child: avatarContent,
+      );
+    } else if (hasCyberAura) {
+      avatarContent = Container(
+        padding: const EdgeInsets.all(2.5),
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          gradient: const LinearGradient(
+            colors: [AppColors.blurple, Color(0xFF06B6D4), Color(0xFF8B5CF6)],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: AppColors.blurple.withValues(alpha: 0.45),
+              blurRadius: 8,
+            ),
+          ],
+        ),
+        child: avatarContent,
+      );
+    } else if (hasEmeraldLaurel) {
+      avatarContent = Container(
+        padding: const EdgeInsets.all(2.5),
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          gradient: const LinearGradient(
+            colors: [Color(0xFF34D399), AppColors.emerald, Color(0xFF059669)],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: AppColors.emerald.withValues(alpha: 0.4),
+              blurRadius: 7,
             ),
           ],
         ),
@@ -118,7 +162,10 @@ class AqentraAvatar extends StatelessWidget {
       );
     }
 
-    if (!showOnlineDot && !hasGradCap) {
+    final showTopBadge =
+        (hasGradCap || (hasGoldFrame && radius >= 16) || (hasEmeraldLaurel && radius >= 16));
+
+    if (!showOnlineDot && !showTopBadge) {
       return avatarContent;
     }
 
@@ -144,6 +191,42 @@ class AqentraAvatar extends StatelessWidget {
               child: Icon(
                 Icons.school_rounded,
                 size: (radius * 0.52).clamp(9.0, 15.0),
+                color: Colors.white,
+              ),
+            ),
+          )
+        else if (hasGoldFrame && radius >= 16)
+          Positioned(
+            right: -2,
+            top: -3,
+            child: Container(
+              padding: const EdgeInsets.all(2.5),
+              decoration: BoxDecoration(
+                color: AppColors.amberDark,
+                shape: BoxShape.circle,
+                border: Border.all(color: dotBorderColor, width: 1.5),
+              ),
+              child: Icon(
+                Icons.workspace_premium_rounded,
+                size: (radius * 0.48).clamp(9.0, 14.0),
+                color: Colors.white,
+              ),
+            ),
+          )
+        else if (hasEmeraldLaurel && radius >= 16)
+          Positioned(
+            right: -2,
+            top: -3,
+            child: Container(
+              padding: const EdgeInsets.all(2.5),
+              decoration: BoxDecoration(
+                color: AppColors.emeraldDark,
+                shape: BoxShape.circle,
+                border: Border.all(color: dotBorderColor, width: 1.5),
+              ),
+              child: Icon(
+                Icons.eco_rounded,
+                size: (radius * 0.48).clamp(9.0, 14.0),
                 color: Colors.white,
               ),
             ),

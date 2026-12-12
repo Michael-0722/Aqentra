@@ -90,6 +90,11 @@ class _FeedScreenState extends State<FeedScreen> {
       return matchesSubject && matchesLevel && matchesQuery;
     }).toList();
 
+    filteredQuestions.sort((a, b) {
+      if (a.isPinned != b.isPinned) return a.isPinned ? -1 : 1;
+      return 0;
+    });
+
     return Scaffold(
       backgroundColor: canvasColor,
       appBar: AqentraAppBar(

@@ -181,6 +181,61 @@ class _HomeScreenState extends State<HomeScreen> {
         color: AppColors.blurple,
         child: CustomScrollView(
           slivers: [
+            if (appState.pendingLevelUp != null)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        colors: [
+                          appState.pendingLevelUp!.rankColor.withValues(alpha: isDark ? 0.28 : 0.16),
+                          AppColors.blurple.withValues(alpha: isDark ? 0.22 : 0.1),
+                        ],
+                      ),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                        color: appState.pendingLevelUp!.rankColor.withValues(alpha: 0.5),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Text(
+                          appState.pendingLevelUp!.rankEmoji,
+                          style: const TextStyle(fontSize: 24),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Level Up! Level ${appState.pendingLevelUp!.level}',
+                                style: AppTypography.titleMedium.copyWith(
+                                  fontWeight: FontWeight.w800,
+                                  color: primaryText,
+                                ),
+                              ),
+                              Text(
+                                'New Rank Unlocked: ${appState.pendingLevelUp!.rankTitle}',
+                                style: AppTypography.bodySmall.copyWith(
+                                  color: mutedText,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          icon: Icon(Icons.close_rounded, size: 18, color: mutedText),
+                          onPressed: () => appState.clearPendingLevelUp(),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
             // 1. Editorial Greeting & Streak Pill
             SliverToBoxAdapter(
               child: Padding(
@@ -584,6 +639,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                     radius: 19,
                                     showOnlineDot: true,
                                     isOnline: tutor.isOnline,
+                                    equippedCosmetic: tutor.equippedCosmetic,
                                   ),
                                   const Spacer(),
                                   Row(
@@ -954,6 +1010,9 @@ class _HomeScreenState extends State<HomeScreen> {
                     imageUrl: peerAvatar,
                     name: peerName,
                     radius: 13,
+                    equippedCosmetic: AqentraScope.of(context).cosmeticForUser(
+                      isStudent ? session.tutorId : session.studentId,
+                    ),
                   ),
                   const SizedBox(width: 8),
                   Expanded(

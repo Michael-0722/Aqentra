@@ -44,9 +44,10 @@ class TutoringRepository {
     required String subject,
     required DateTime scheduledAt,
     String description = '',
-    int durationMinutes = 45,
+    int durationMinutes = 60,
     double hourlyRate = 0.0,
     double feePercent = 15.0,
+    String paymentMethod = 'Wallet',
   }) async {
     if (_client == null) return null;
     try {
@@ -56,6 +57,7 @@ class TutoringRepository {
         'p_description': description,
         'p_scheduled_at': scheduledAt.toIso8601String(),
         'p_duration_minutes': durationMinutes,
+        'p_payment_method': paymentMethod,
       });
       if (res is Map<String, dynamic>) {
         final map = Map<String, dynamic>.from(res);
@@ -94,15 +96,84 @@ class TutoringRepository {
   Future<TutoringSession?> acceptSession(String sessionId) async {
     if (_client == null) return null;
     try {
-      final res = await _client
-          .from('tutoring_sessions')
-          .update({'status': 'accepted'})
-          .eq('id', sessionId)
-          .select()
-          .single();
-      return TutoringSession.fromJson(res);
-    } catch (_) {
+      final res = await _client.rpc('accept_tutoring_session', params: {
+        'p_session_id': sessionId,
+      });
+      if (res is Map<String, dynamic>) {
+        return TutoringSession.fromJson(res);
+      }
       return null;
+    } catch (_) {
+      try {
+        final res = await _client
+            .from('tutoring_sessions')
+            .update({'status': 'accepted'})
+            .eq('id', sessionId)
+            .select()
+            .single();
+        return TutoringSession.fromJson(res);
+      } catch (_) {
+        return null;
+      }
+    }
+  }
+
+  Future<TutoringSession?> rescheduleSession(
+    String sessionId,
+    DateTime newScheduledAt,
+  ) async {
+    if (_client == null) return null;
+    try {
+      final res = await _client.rpc('reschedule_tutoring_session', params: {
+        'p_session_id': sessionId,
+        'p_new_scheduled_at': newScheduledAt.toIso8601String(),
+      });
+      if (res is Map<String, dynamic>) {
+        return TutoringSession.fromJson(res);
+      }
+      return null;
+    } catch (_) {
+      try {
+        final res = await _client
+            .from('tutoring_sessions')
+            .update({'scheduled_at': newScheduledAt.toIso8601String()})
+            .eq('id', sessionId)
+            .select()
+            .single();
+        return TutoringSession.fromJson(res);
+      } catch (_) {
+        return null;
+      }
+    }
+  }
+
+  Future<List<({DateTime scheduledAt, int durationMinutes})>> fetchTutorBusySlots(
+    String tutorId, {
+    DateTime? from,
+    DateTime? to,
+  }) async {
+    if (_client == null) return const [];
+    try {
+      final res = await _client.rpc('get_tutor_busy_slots', params: {
+        'p_tutor_id': tutorId,
+        if (from != null) 'p_from': from.toIso8601String(),
+        if (to != null) 'p_to': to.toIso8601String(),
+      });
+      if (res is List) {
+        return res
+            .whereType<Map>()
+            .map((row) {
+              final dt = DateTime.tryParse(row['scheduled_at']?.toString() ?? '')?.toLocal();
+              final dur = (row['duration_minutes'] as num?)?.toInt() ?? 60;
+              if (dt == null) return null;
+              return (scheduledAt: dt, durationMinutes: dur);
+            })
+            .whereType<({DateTime scheduledAt, int durationMinutes})>()
+            .toList();
+      }
+      return const [];
+    } catch (_) {
+      return const [];
     }
   }
 
@@ -227,9 +298,17 @@ class TutoringRepository {
     required String sessionId,
     required String senderId,
     required String text,
+    String messageType = 'text',
     bool isCodeSnippet = false,
     String? codeSnippet,
     String? language,
+    String? attachmentTitle,
+    String? attachmentType,
+    String? attachmentUrl,
+    String? replyToMessageId,
+    String? replyToSenderName,
+    String? replyToBody,
+    bool rethrowOnError = false,
   }) async {
     if (_client == null) return null;
     try {
@@ -237,20 +316,87 @@ class TutoringRepository {
         'session_id': sessionId,
         'sender_id': senderId,
         'text': text,
-        'is_code_snippet': isCodeSnippet,
+        'message_type': messageType,
+        'is_code_snippet': isCodeSnippet || messageType == 'code',
         'code_snippet': codeSnippet,
         'language': language ?? 'dart',
+        'status': 'delivered',
+        if (attachmentTitle != null) 'attachment_title': attachmentTitle,
+        if (attachmentType != null) 'attachment_type': attachmentType,
+        if (attachmentUrl != null) 'attachment_url': attachmentUrl,
+        if (replyToMessageId != null) 'reply_to_message_id': replyToMessageId,
+        if (replyToSenderName != null) 'reply_to_sender_name': replyToSenderName,
+        if (replyToBody != null) 'reply_to_body': replyToBody,
       }).select().single();
 
+      return ChatMessage.fromJson(res);
+    } catch (_) {
+      if (rethrowOnError) rethrow;
+      return null;
+    }
+  }
+
+  Future<ChatMessage?> editMessage({
+    required String messageId,
+    required String senderId,
+    required String newText,
+  }) async {
+    if (_client == null) return null;
+    try {
+      final res = await _client
+          .from('chat_messages')
+          .update({
+            'text': newText,
+            'is_edited': true,
+            'edited_at': DateTime.now().toUtc().toIso8601String(),
+          })
+          .eq('id', messageId)
+          .eq('sender_id', senderId)
+          .select()
+          .single();
       return ChatMessage.fromJson(res);
     } catch (_) {
       return null;
     }
   }
 
+  Future<ChatMessage?> markAttachmentHelpful(String messageId) async {
+    if (_client == null) return null;
+    try {
+      final res = await _client.rpc('mark_attachment_helpful', params: {
+        'p_message_id': messageId,
+      });
+      if (res is Map<String, dynamic>) {
+        return ChatMessage.fromJson(res);
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> markSessionMessagesSeen({
+    required String sessionId,
+    required String viewerId,
+  }) async {
+    if (_client == null) return;
+    try {
+      await _client
+          .from('chat_messages')
+          .update({
+            'status': 'seen',
+            'seen_at': DateTime.now().toUtc().toIso8601String(),
+          })
+          .eq('session_id', sessionId)
+          .neq('sender_id', viewerId)
+          .neq('status', 'seen');
+    } catch (_) {}
+  }
+
   RealtimeChannel? subscribeToChatMessages({
     required String sessionId,
     required void Function(ChatMessage message) onMessageReceived,
+    void Function(ChatMessage message)? onMessageUpdated,
     void Function(String userId, bool isTyping)? onTypingChange,
     void Function(List<String> onlineUserIds)? onPresenceChange,
   }) {
@@ -279,6 +425,26 @@ class TutoringRepository {
           } catch (_) {}
         },
       );
+
+      // 1b. Live seen/delivered status updates
+      if (onMessageUpdated != null) {
+        channel.onPostgresChanges(
+          event: PostgresChangeEvent.update,
+          schema: 'public',
+          table: 'chat_messages',
+          filter: PostgresChangeFilter(
+            type: PostgresChangeFilterType.eq,
+            column: 'session_id',
+            value: sessionId,
+          ),
+          callback: (payload) {
+            try {
+              final msg = ChatMessage.fromJson(payload.newRecord);
+              onMessageUpdated(msg);
+            } catch (_) {}
+          },
+        );
+      }
 
       // 2. Typing indicator broadcast
       if (onTypingChange != null) {

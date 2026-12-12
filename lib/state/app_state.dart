@@ -24,6 +24,7 @@ import '../core/repositories/wallet_repository.dart';
 import '../core/services/app_error_mapper.dart';
 import '../core/services/network_service.dart';
 import '../core/services/supabase_service.dart';
+import '../core/utils/scholar_level.dart';
 import 'seed_data.dart';
 
 /// Central state management for Aqentra using native InheritedNotifier.
@@ -54,6 +55,9 @@ class AppState extends ChangeNotifier {
   List<TutorApplication> tutorApplications = [];
   List<ReportItem> reports = [];
   List<Person> _adminUsers = [];
+  final Map<String, Person> _peerProfilesById = {};
+  void Function()? _unsubscribeProfiles;
+  void Function()? _unsubscribeFeed;
   List<Person> get allUsers => _adminUsers.isNotEmpty
       ? _adminUsers
       : <Person>[
@@ -68,6 +72,17 @@ class AppState extends ChangeNotifier {
   int _idCounter = 0;
   int navIndex = 0;
   bool isDarkMode = false;
+  DateTime? xpBoostExpiresAt;
+  ScholarLevelInfo? pendingLevelUp;
+
+  bool get hasDoubleXpActive =>
+      xpBoostExpiresAt != null && xpBoostExpiresAt!.isAfter(DateTime.now());
+
+  void clearPendingLevelUp() {
+    if (pendingLevelUp == null) return;
+    pendingLevelUp = null;
+    notifyListeners();
+  }
 
   int get coinsBalance => (currentUser?.walletBalance ?? 0.0).round();
   int get campusPointsBalance => currentUser?.campusPoints ?? 0;
@@ -284,10 +299,12 @@ class AppState extends ChangeNotifier {
             authUser.id,
             rethrowOnError: true,
           );
+          _hydrateInventoryFromCurrentUser();
         }
 
         final uid = currentUserId;
         final isAdmin = currentUser?.isAdmin == true;
+        final canModerate = currentUser?.canModerate == true;
 
         // Isolate non-network PostgREST/RLS errors per query so a single
         // secondary table issue doesn't abort the entire sync or falsely
@@ -315,6 +332,14 @@ class AppState extends ChangeNotifier {
             () => walletRepo.fetchPlatformFeePercent(rethrowOnError: true),
             null,
           ),
+          guardSecondary(
+            () => authRepo.fetchPublicProfiles(),
+            const <Person>[],
+          ),
+          guardSecondary(
+            () => questionRepo.fetchAllAnswers(),
+            answers,
+          ),
           if (uid != null)
             guardSecondary(
               () => tutoringRepo.fetchUserSessions(uid, rethrowOnError: true),
@@ -333,7 +358,7 @@ class AppState extends ChangeNotifier {
               () => adminRepo.fetchTutorApplications(rethrowOnError: true),
               tutorApplications,
             ),
-          if (isAdmin)
+          if (canModerate)
             guardSecondary(
               () => adminRepo.fetchReports(rethrowOnError: true),
               reports,
@@ -353,14 +378,29 @@ class AppState extends ChangeNotifier {
         if (fetchedFee != null) {
           platformFeePercent = fetchedFee;
         }
-        var idx = 4;
+        final fetchedPeers = results[4] as List<Person>;
+        for (final p in fetchedPeers) {
+          if (p.id.isNotEmpty) {
+            _peerProfilesById[p.id] = p;
+          }
+          if (p.id == uid && currentUser != null) {
+            currentUser = p;
+            _hydrateInventoryFromCurrentUser();
+          }
+        }
+        answers = results[5] as List<Answer>;
+        var idx = 6;
         if (uid != null) {
           sessions = results[idx++] as List<TutoringSession>;
           transactions = results[idx++] as List<WalletTransaction>;
         }
         if (isAdmin) {
           tutorApplications = results[idx++] as List<TutorApplication>;
+        }
+        if (canModerate) {
           reports = results[idx++] as List<ReportItem>;
+        }
+        if (isAdmin) {
           _adminUsers = results[idx++] as List<Person>;
         }
       })().timeout(syncTimeout);
@@ -373,6 +413,32 @@ class AppState extends ChangeNotifier {
       if (wasOffline) {
         _markJustReconnected();
       }
+      _ensureProfilesSubscribed();
+      _ensureFeedSubscribed();
+      if (currentUserId != null && authRepo.isConnected && currentUser?.isOnline != true) {
+        final activeId = currentUserId!;
+        _updatePerson(activeId, (p) => p.copyWith(isOnline: true));
+        authRepo.setOnlineStatus(activeId, true).catchError((_) {});
+      }
+      if (tutoringRepo.isConnected && sessions.isNotEmpty) {
+        for (final s in sessions.take(10)) {
+          tutoringRepo.fetchChatMessages(s.id).then((fetched) {
+            if (fetched.isEmpty) return;
+            var changed = false;
+            for (final msg in fetched) {
+              if (!chatMessages.any((m) => m.id == msg.id)) {
+                chatMessages.add(msg);
+                changed = true;
+              }
+            }
+            if (changed) {
+              chatMessages.sort((a, b) => a.createdAt.compareTo(b.createdAt));
+              notifyListeners();
+            }
+          }).catchError((_) {});
+        }
+      }
+      _recomputeAchievements();
       notifyListeners();
     } catch (e) {
       final networkDown = AppErrorMapper.isNetworkError(e);
@@ -472,46 +538,415 @@ class AppState extends ChangeNotifier {
     }
 
     userInventory.add(item.id);
+    _updatePerson(
+      currentUser!.id,
+      (p) => p.copyWith(inventory: List<String>.from(userInventory)),
+    );
+    if (item.id == 'item_xp_booster') {
+      xpBoostExpiresAt = DateTime.now().add(const Duration(hours: 24));
+    }
+    if (walletRepo.isConnected) {
+      walletRepo
+          .purchaseShopItem(
+            userId: currentUser!.id,
+            itemId: item.id,
+            cost: item.costCoins,
+            useCoins: useCoins,
+            isCosmetic: item.category == ShopCategory.cosmetic,
+            itemName: item.name,
+          )
+          .then((updated) {
+        if (updated != null && currentUser?.id == updated.id) {
+          currentUser = updated;
+          _hydrateInventoryFromCurrentUser();
+          notifyListeners();
+        }
+      }).catchError((Object e) {
+        reportBackendWriteError(e, actionLabel: 'Shop purchase');
+      });
+    } else if (item.category == ShopCategory.cosmetic && authRepo.isConnected) {
+      authRepo
+          .updateProfile(
+            userId: currentUser!.id,
+            equippedCosmetic: item.id,
+          )
+          .catchError((_) {});
+    }
+    _recomputeAchievements();
 
     errorMessage = null;
     notifyListeners();
     return true;
   }
 
+  void _hydrateInventoryFromCurrentUser() {
+    final saved = currentUser?.inventory;
+    if (saved != null && saved.isNotEmpty) {
+      final merged = <String>[...saved];
+      for (final id in userInventory) {
+        if (!merged.contains(id)) merged.add(id);
+      }
+      userInventory = merged;
+    }
+    final claimed = currentUser?.claimedAchievements;
+    if (claimed != null && claimed.isNotEmpty) {
+      for (var i = 0; i < achievements.length; i++) {
+        if (claimed.contains(achievements[i].id) && !achievements[i].isClaimed) {
+          achievements[i] = achievements[i].copyWith(
+            isClaimed: true,
+            currentProgress: achievements[i].targetProgress,
+          );
+        }
+      }
+    }
+  }
+
+  bool activateXpBooster() {
+    if (currentUser == null) return false;
+    final idx = userInventory.indexOf('item_xp_booster');
+    if (idx == -1) return false;
+    userInventory.removeAt(idx);
+    _updatePerson(
+      currentUser!.id,
+      (p) => p.copyWith(inventory: List<String>.from(userInventory)),
+    );
+    xpBoostExpiresAt = DateTime.now().add(const Duration(hours: 24));
+    notifyListeners();
+    if (authRepo.isConnected) {
+      authRepo.consumeInventoryItem('item_xp_booster').catchError((_) => null);
+    }
+    return true;
+  }
+
+  bool useQuestionBoost(String questionId) {
+    if (currentUser == null) return false;
+    final invIdx = userInventory.indexOf('item_question_boost');
+    if (invIdx == -1) return false;
+    final qIdx = questions.indexWhere((q) => q.id == questionId);
+    if (qIdx == -1) return false;
+    userInventory.removeAt(invIdx);
+    _updatePerson(
+      currentUser!.id,
+      (p) => p.copyWith(inventory: List<String>.from(userInventory)),
+    );
+    final pinnedQ = questions.removeAt(qIdx).copyWith(isPinned: true);
+    questions.insert(0, pinnedQ);
+    notifyListeners();
+    if (authRepo.isConnected) {
+      authRepo.consumeInventoryItem('item_question_boost').catchError((_) => null);
+    }
+    return true;
+  }
+
+  static const int maxEquippedBadges = 3;
+
+  Person? personForUser(String? userId) {
+    if (userId == null || userId.isEmpty) return null;
+    if (currentUser?.id == userId) return currentUser;
+    for (final t in tutors) {
+      if (t.id == userId) return t;
+    }
+    return _peerProfilesById[userId];
+  }
+
+  Future<Person?> loadPeerProfile(String userId) async {
+    final existing = personForUser(userId);
+    if (!authRepo.isConnected) return existing;
+    final fetched = await authRepo.fetchProfile(userId);
+    if (fetched != null) {
+      _mergePeerProfile(fetched);
+      notifyListeners();
+      return fetched;
+    }
+    return existing;
+  }
+
+  void _mergePeerProfile(Person updated) {
+    if (updated.id.isEmpty) return;
+    _peerProfilesById[updated.id] = updated;
+    if (currentUser?.id == updated.id) {
+      final oldLevel = ScholarLevelInfo.fromXp(currentUser!.xp).level;
+      currentUser = currentUser!.copyWith(
+        xp: updated.xp > currentUser!.xp ? updated.xp : currentUser!.xp,
+        campusPoints: updated.campusPoints > currentUser!.campusPoints
+            ? updated.campusPoints
+            : currentUser!.campusPoints,
+        streak: updated.streak > currentUser!.streak ? updated.streak : currentUser!.streak,
+      );
+      final newInfo = ScholarLevelInfo.fromXp(currentUser!.xp);
+      if (newInfo.level > oldLevel) {
+        pendingLevelUp = newInfo;
+      }
+      _recomputeAchievements();
+    }
+    final tutorIdx = tutors.indexWhere((t) => t.id == updated.id);
+    if (tutorIdx != -1) {
+      tutors[tutorIdx] = tutors[tutorIdx].copyWith(
+        equippedCosmetic: updated.equippedCosmetic,
+        clearEquippedCosmetic: updated.equippedCosmetic == null,
+        equippedBadges: updated.equippedBadges,
+        isOnline: updated.isOnline,
+        bio: updated.bio,
+        xp: updated.xp,
+        streak: updated.streak,
+        avatarUrl: updated.avatarUrl,
+      );
+    }
+  }
+
+  void _ensureProfilesSubscribed() {
+    if (_unsubscribeProfiles != null || !authRepo.isConnected) return;
+    _unsubscribeProfiles = authRepo.subscribeToProfiles((updated) {
+      _mergePeerProfile(updated);
+      notifyListeners();
+    });
+  }
+
+  void _ensureFeedSubscribed() {
+    if (_unsubscribeFeed != null || !questionRepo.isConnected) return;
+    _unsubscribeFeed = questionRepo.subscribeToFeed(
+      onQuestionAdded: (q) {
+        if (questions.any((existing) => existing.id == q.id)) return;
+        final optIdx = questions.indexWhere(
+          (existing) =>
+              existing.id.startsWith('q_') &&
+              existing.authorId == q.authorId &&
+              existing.title == q.title,
+        );
+        final author = personForUser(q.authorId);
+        final hydrated = q.copyWith(
+          authorName: author?.displayName ?? q.authorName,
+          authorAvatar: author?.avatarUrl ?? q.authorAvatar,
+          authorVerified: author?.isVerified ?? q.authorVerified,
+        );
+        if (optIdx != -1) {
+          questions[optIdx] = hydrated;
+        } else {
+          questions.insert(0, hydrated);
+        }
+        notifyListeners();
+      },
+      onAnswerAdded: (a) {
+        if (answers.any((existing) => existing.id == a.id)) return;
+        final optIdx = answers.indexWhere(
+          (existing) =>
+              existing.id.startsWith('ans_') &&
+              existing.questionId == a.questionId &&
+              existing.authorId == a.authorId &&
+              existing.body == a.body,
+        );
+        final author = personForUser(a.authorId);
+        final hydrated = a.copyWith(
+          authorName: author?.displayName ?? a.authorName,
+          authorAvatar: author?.avatarUrl ?? a.authorAvatar,
+          authorVerified: author?.isVerified ?? a.authorVerified,
+        );
+        if (optIdx != -1) {
+          answers[optIdx] = hydrated;
+        } else {
+          answers.add(hydrated);
+          final qIdx = questions.indexWhere((q) => q.id == a.questionId);
+          if (qIdx != -1) {
+            questions[qIdx] = questions[qIdx].copyWith(
+              answerCount: questions[qIdx].answerCount + 1,
+            );
+          }
+        }
+        notifyListeners();
+      },
+    );
+  }
+
+  String? cosmeticForUser(String? userId) => personForUser(userId)?.equippedCosmetic;
+
+  String? avatarForUser(String? userId, {String? fallback}) {
+    final live = personForUser(userId)?.avatarUrl;
+    if (live != null && live.trim().isNotEmpty) return live;
+    return fallback;
+  }
+
+  List<String> badgesForUser(String? userId) =>
+      personForUser(userId)?.equippedBadges ?? const [];
+
   void equipCosmetic(String? itemId) {
     if (currentUser == null) return;
     if (itemId != null && !userInventory.contains(itemId)) return;
     final next = currentUser!.equippedCosmetic == itemId ? null : itemId;
-    currentUser = Person(
-      id: currentUser!.id,
-      displayName: currentUser!.displayName,
-      email: currentUser!.email,
-      avatarUrl: currentUser!.avatarUrl,
-      academicLevel: currentUser!.academicLevel,
-      subjects: currentUser!.subjects,
-      schoolName: currentUser!.schoolName,
-      bio: currentUser!.bio,
-      isTutor: currentUser!.isTutor,
-      isVerified: currentUser!.isVerified,
-      isAdmin: currentUser!.isAdmin,
-      isTutorPending: currentUser!.isTutorPending,
-      isOnline: currentUser!.isOnline,
-      xp: currentUser!.xp,
-      streak: currentUser!.streak,
-      rating: currentUser!.rating,
-      sessionCount: currentUser!.sessionCount,
-      setupComplete: currentUser!.setupComplete,
-      hourlyRate: currentUser!.hourlyRate,
-      walletBalance: currentUser!.walletBalance,
-      pendingEscrow: currentUser!.pendingEscrow,
-      campusPoints: currentUser!.campusPoints,
-      equippedCosmetic: next,
-      availableDays: currentUser!.availableDays,
-      availableWindow: currentUser!.availableWindow,
-      supportedDurations: currentUser!.supportedDurations,
-      createdAt: currentUser!.createdAt,
+    _updatePerson(
+      currentUser!.id,
+      (p) => p.copyWith(
+        equippedCosmetic: next,
+        clearEquippedCosmetic: next == null,
+      ),
     );
+    if (authRepo.isConnected) {
+      authRepo
+          .updateProfile(
+            userId: currentUser!.id,
+            equippedCosmetic: next,
+            clearEquippedCosmetic: next == null,
+          )
+          .catchError((_) {});
+    }
+    _recomputeAchievements();
     notifyListeners();
+  }
+
+  /// Toggles an unlocked/claimed achievement badge on the user's public profile.
+  /// Returns true if equipped/unequipped, false if at the max 3 limit.
+  bool toggleEquippedBadge(String achievementId) {
+    if (currentUser == null) return false;
+    final achIdx = achievements.indexWhere((a) => a.id == achievementId);
+    if (achIdx == -1) return false;
+    final ach = achievements[achIdx];
+    if (!ach.isClaimed && !ach.isCompleted) return false;
+
+    final currentBadges = List<String>.from(currentUser!.equippedBadges);
+    if (currentBadges.contains(achievementId)) {
+      currentBadges.remove(achievementId);
+    } else {
+      if (currentBadges.length >= maxEquippedBadges) {
+        setError('You can showcase up to $maxEquippedBadges badges on your profile.');
+        return false;
+      }
+      currentBadges.add(achievementId);
+    }
+
+    _updatePerson(
+      currentUser!.id,
+      (p) => p.copyWith(equippedBadges: currentBadges),
+    );
+    if (authRepo.isConnected) {
+      authRepo
+          .updateProfile(
+            userId: currentUser!.id,
+            equippedBadges: currentBadges,
+          )
+          .catchError((_) {});
+    }
+    errorMessage = null;
+    notifyListeners();
+    return true;
+  }
+
+  void refreshAchievements() {
+    _recomputeAchievements();
+    notifyListeners();
+  }
+
+  void _recomputeAchievements() {
+    final user = currentUser;
+    if (user == null) return;
+
+    final uid = user.id;
+    final askedCount = questions.where((q) => q.authorId == uid).length;
+    final userAnswers = answers.where((a) => a.authorId == uid).toList();
+    final answersCount = userAnswers.length;
+    final acceptedCount = userAnswers.where((a) => a.isBest).length;
+    final sharedMaterialsCount = chatMessages
+        .where((m) => m.senderId == uid && m.messageType == 'material')
+        .length;
+    final completedSessionsFromList = sessions
+        .where((s) => (s.studentId == uid || s.tutorId == uid) && s.status == 'completed')
+        .length;
+    final completedSessionsCount =
+        completedSessionsFromList > user.sessionCount ? completedSessionsFromList : user.sessionCount;
+    final reviewCount = reviewsForTutor(uid).length;
+    final hasCosmetic = (user.equippedCosmetic != null && user.equippedCosmetic!.isNotEmpty) ||
+        userInventory.any((id) => shopItems.any((s) => s.id == id && s.category == ShopCategory.cosmetic));
+    final hasCompleteProfile =
+        (user.bio != null && user.bio!.trim().isNotEmpty) && user.subjects.length >= 2;
+    final isUmVerified =
+        user.isVerified || AuthRepository.isUmindanaoEmail(user.email ?? '');
+
+    final progressById = <String, int>{
+      'ach_first_question': askedCount,
+      'ach_inquirer_5': askedCount,
+      'ach_first_answer': answersCount,
+      'ach_mentor_voice': answersCount,
+      'ach_campus_sage': acceptedCount,
+      'ach_resource_sharer': sharedMaterialsCount,
+      'ach_first_session': completedSessionsCount,
+      'ach_peer_scholar': completedSessionsCount,
+      'ach_tutor_veteran': completedSessionsCount,
+      'ach_top_rated': reviewCount,
+      'ach_streak_3': user.streak,
+      'ach_streak_5': user.streak,
+      'ach_streak_14': user.streak,
+      'ach_streak_30': user.streak,
+      'ach_um_verified': isUmVerified ? 1 : 0,
+      'ach_profile_pro': hasCompleteProfile ? 1 : 0,
+      'ach_xp_500': user.xp,
+      'ach_style_collector': hasCosmetic ? 1 : 0,
+    };
+
+    for (var i = 0; i < achievements.length; i++) {
+      final ach = achievements[i];
+      final live = progressById[ach.id];
+      if (live == null) continue;
+      // Never regress below seeded/existing progress so demo & claimed badges stay intact.
+      final nextProgress = live > ach.currentProgress ? live : ach.currentProgress;
+      final clamped = nextProgress > ach.targetProgress ? ach.targetProgress : nextProgress;
+      if (clamped != ach.currentProgress) {
+        achievements[i] = ach.copyWith(currentProgress: clamped);
+      }
+    }
+  }
+
+  void _awardXpToCurrentUser(
+    int baseXp, {
+    int bonusPoints = 0,
+    bool applyBooster = true,
+    String? claimedAchievementId,
+  }) {
+    final user = currentUser;
+    if (user == null) return;
+    final oldLevel = ScholarLevelInfo.fromXp(user.xp).level;
+    final earnedXp = (applyBooster && hasDoubleXpActive) ? baseXp * 2 : baseXp;
+    final newXp = user.xp + earnedXp;
+
+    _updatePerson(
+      user.id,
+      (p) => p.copyWith(
+        xp: newXp,
+        campusPoints: p.campusPoints + bonusPoints,
+        claimedAchievements: claimedAchievementId != null &&
+                !p.claimedAchievements.contains(claimedAchievementId)
+            ? [...p.claimedAchievements, claimedAchievementId]
+            : p.claimedAchievements,
+      ),
+    );
+
+    if (authRepo.isConnected &&
+        (earnedXp > 0 || bonusPoints > 0 || claimedAchievementId != null)) {
+      authRepo
+          .awardProgress(
+            xp: earnedXp,
+            campusPoints: bonusPoints,
+            claimedAchievementId: claimedAchievementId,
+          )
+          .catchError((_) => null);
+    }
+
+    final newInfo = ScholarLevelInfo.fromXp(newXp);
+    if (newInfo.level > oldLevel) {
+      pendingLevelUp = newInfo;
+      notifications.insert(
+        0,
+        AppNotification(
+          id: _uniqueId('notif'),
+          recipientId: user.id,
+          actorId: user.id,
+          actorName: 'Aqentra Level System',
+          type: 'level_up',
+          payload: {
+            'message':
+                '${newInfo.rankEmoji} Level Up! You reached Level ${newInfo.level} · ${newInfo.rankTitle}!',
+          },
+          createdAt: DateTime.now(),
+        ),
+      );
+    }
   }
 
   bool claimAchievement(String achievementId) {
@@ -523,13 +958,13 @@ class AppState extends ChangeNotifier {
 
     achievements[idx] = ach.copyWith(isClaimed: true);
 
-    _updatePerson(
-      currentUser!.id,
-      (p) => p.copyWith(
-        xp: p.xp + ach.rewardXp,
-        campusPoints: p.campusPoints + ach.rewardCoins,
-      ),
+    _awardXpToCurrentUser(
+      ach.rewardXp,
+      bonusPoints: ach.rewardCoins,
+      applyBooster: false,
+      claimedAchievementId: achievementId,
     );
+    _recomputeAchievements();
 
     notifyListeners();
     return true;
@@ -554,7 +989,12 @@ class AppState extends ChangeNotifier {
         .map((s) => s.id)
         .toSet();
     return chatMessages
-        .where((m) => userSessionIds.contains(m.sessionId) && m.senderId != currentUserId)
+        .where(
+          (m) =>
+              userSessionIds.contains(m.sessionId) &&
+              m.senderId != currentUserId &&
+              m.status != 'seen',
+        )
         .length;
   }
 
@@ -564,15 +1004,31 @@ class AppState extends ChangeNotifier {
         .toList();
   }
 
+  Set<String> _peerSessionIdsFor(String sessionId) {
+    final target = sessions.where((s) => s.id == sessionId).firstOrNull;
+    if (target == null) return {sessionId};
+    return sessions
+        .where((s) => s.tutorId == target.tutorId && s.studentId == target.studentId)
+        .map((s) => s.id)
+        .toSet();
+  }
+
   ChatMessage? getLastMessageForSession(String sessionId) {
-    final msgs = chatMessages.where((m) => m.sessionId == sessionId).toList();
+    final ids = _peerSessionIdsFor(sessionId);
+    final msgs = chatMessages.where((m) => ids.contains(m.sessionId)).toList();
     if (msgs.isEmpty) return null;
-    return msgs.last;
+    return msgs.reduce((a, b) => a.createdAt.isAfter(b.createdAt) ? a : b);
   }
 
   int getUnreadCountForSession(String sessionId) {
+    final ids = _peerSessionIdsFor(sessionId);
     return chatMessages
-        .where((m) => m.sessionId == sessionId && m.senderId != currentUserId)
+        .where(
+          (m) =>
+              ids.contains(m.sessionId) &&
+              m.senderId != currentUserId &&
+              m.status != 'seen',
+        )
         .length;
   }
 
@@ -661,6 +1117,7 @@ class AppState extends ChangeNotifier {
                 setupComplete: true,
               );
           currentUserId = currentUser!.id;
+          _hydrateInventoryFromCurrentUser();
           await syncWithSupabase(force: true);
           setLoading(false);
           notifyListeners();
@@ -1045,7 +1502,11 @@ class AppState extends ChangeNotifier {
   }
 
   void signOut() {
+    final uid = currentUserId;
     if (authRepo.isConnected) {
+      if (uid != null) {
+        authRepo.setOnlineStatus(uid, false).catchError((_) {});
+      }
       authRepo.signOut().catchError((_) {});
     }
     _cancelAutoReconnect();
@@ -1053,6 +1514,9 @@ class AppState extends ChangeNotifier {
     _pendingSignupPassword = null;
     currentUserId = null;
     currentUser = null;
+    userInventory = [];
+    xpBoostExpiresAt = null;
+    pendingLevelUp = null;
     errorMessage = null;
     syncError = null;
     actionErrorMessage = null;
@@ -1126,6 +1590,7 @@ class AppState extends ChangeNotifier {
         academicLevel: academicLevel,
         avatarUrl: avatarUrl,
       );
+      _recomputeAchievements();
       notifyListeners();
 
       if (authRepo.isConnected && currentUserId != null) {
@@ -1170,12 +1635,8 @@ class AppState extends ChangeNotifier {
       createdAt: DateTime.now(),
     );
     questions.insert(0, newQ);
-    if (currentUser != null) {
-      currentUser = currentUser!.copyWith(
-        xp: currentUser!.xp + 15,
-        campusPoints: currentUser!.campusPoints + 5,
-      );
-    }
+    _awardXpToCurrentUser(15, bonusPoints: 5);
+    _recomputeAchievements();
     notifyListeners();
 
     if (questionRepo.isConnected && currentUserId != null) {
@@ -1190,6 +1651,18 @@ class AppState extends ChangeNotifier {
             isAnonymous: isAnonymous,
             rethrowOnError: true,
           )
+          .then((saved) {
+            if (saved == null) return null;
+            final idx = questions.indexWhere((q) => q.id == newQ.id);
+            if (idx != -1) {
+              questions[idx] = saved.copyWith(
+                authorAvatar: saved.authorAvatar ?? newQ.authorAvatar,
+                academicLevel: saved.academicLevel ?? newQ.academicLevel,
+              );
+              notifyListeners();
+            }
+            return saved;
+          })
           .catchError((Object e) {
             reportBackendWriteError(e, actionLabel: 'Question post');
             return null;
@@ -1214,6 +1687,29 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  Future<void> loadAnswersForQuestion(String questionId) async {
+    if (!questionRepo.isConnected) return;
+    try {
+      final fetched = await questionRepo.fetchAnswers(questionId);
+      if (fetched.isEmpty) return;
+      var changed = false;
+      for (final ans in fetched) {
+        final idx = answers.indexWhere((a) => a.id == ans.id);
+        if (idx == -1) {
+          answers.add(ans);
+          changed = true;
+        } else {
+          answers[idx] = ans;
+          changed = true;
+        }
+      }
+      if (changed) {
+        _recomputeAchievements();
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
   void addAnswer({
     required String questionId,
     required String body,
@@ -1235,12 +1731,8 @@ class AppState extends ChangeNotifier {
         answerCount: questions[qIdx].answerCount + 1,
       );
     }
-    if (currentUser != null) {
-      currentUser = currentUser!.copyWith(
-        xp: currentUser!.xp + 30,
-        campusPoints: currentUser!.campusPoints + 15,
-      );
-    }
+    _awardXpToCurrentUser(30, bonusPoints: 15);
+    _recomputeAchievements();
     notifyListeners();
 
     if (questionRepo.isConnected && currentUserId != null) {
@@ -1252,6 +1744,17 @@ class AppState extends ChangeNotifier {
             body: body,
             rethrowOnError: true,
           )
+          .then((saved) {
+            if (saved == null) return null;
+            final idx = answers.indexWhere((a) => a.id == newAns.id);
+            if (idx != -1) {
+              answers[idx] = saved.copyWith(
+                authorAvatar: saved.authorAvatar ?? newAns.authorAvatar,
+              );
+              notifyListeners();
+            }
+            return saved;
+          })
           .catchError((Object e) {
             reportBackendWriteError(e, actionLabel: 'Answer submission');
             return null;
@@ -1328,9 +1831,7 @@ class AppState extends ChangeNotifier {
       createdAt: DateTime.now(),
     );
     answerReplies.add(newReply);
-    if (currentUser != null) {
-      currentUser = currentUser!.copyWith(xp: currentUser!.xp + 10);
-    }
+    _awardXpToCurrentUser(10);
     notifyListeners();
   }
 
@@ -1354,6 +1855,9 @@ class AppState extends ChangeNotifier {
     answerReplies.removeWhere((r) => r.questionId == questionId || answerIdsToDelete.contains(r.answerId));
     reports.removeWhere((rep) => rep.targetId == questionId && rep.targetType == 'question');
     notifyListeners();
+    if (questionRepo.isConnected) {
+      questionRepo.deleteQuestion(questionId).catchError((_) => false);
+    }
   }
 
   void editQuestion({
@@ -1370,6 +1874,16 @@ class AppState extends ChangeNotifier {
         subject: subject,
       );
       notifyListeners();
+      if (questionRepo.isConnected) {
+        questionRepo
+            .updateQuestion(
+              questionId: questionId,
+              title: title,
+              body: body,
+              subject: subject,
+            )
+            .catchError((_) => false);
+      }
     }
   }
 
@@ -1381,6 +1895,11 @@ class AppState extends ChangeNotifier {
     if (idx != -1) {
       answers[idx] = answers[idx].copyWith(body: body);
       notifyListeners();
+      if (questionRepo.isConnected) {
+        questionRepo
+            .updateAnswer(answerId: answerId, body: body)
+            .catchError((_) => false);
+      }
     }
   }
 
@@ -1423,10 +1942,11 @@ class AppState extends ChangeNotifier {
     required String subject,
     required String description,
     required DateTime scheduledAt,
-    int durationMinutes = 45,
+    int durationMinutes = 60,
     bool isFlexibleSchedule = false,
+    String paymentMethod = 'Wallet',
   }) {
-    final safeDuration = durationMinutes > 0 ? durationMinutes : 45;
+    final safeDuration = durationMinutes > 0 ? durationMinutes : 60;
     final studentId = currentUser?.id ?? currentUserId ?? 'user_alex';
     if (studentId == tutorId) {
       setError('You cannot book a tutoring session with yourself.');
@@ -1454,7 +1974,8 @@ class AppState extends ChangeNotifier {
     final tutorPayout =
         isPaid ? _roundCurrency(totalAmount - platformFee) : 0.0;
 
-    if (isPaid) {
+    final isDirectPay = isPaid && paymentMethod != 'Wallet';
+    if (isPaid && !isDirectPay) {
       final balance = currentUser?.walletBalance ?? 0.0;
       if (currentUser == null || balance < totalAmount) {
         setError(
@@ -1491,7 +2012,9 @@ class AppState extends ChangeNotifier {
       _updatePerson(
         studentId,
         (p) => p.copyWith(
-          walletBalance: _roundCurrency(p.walletBalance - totalAmount),
+          walletBalance: isDirectPay
+              ? p.walletBalance
+              : _roundCurrency(p.walletBalance - totalAmount),
           pendingEscrow: _roundCurrency(p.pendingEscrow + totalAmount),
         ),
       );
@@ -1503,7 +2026,9 @@ class AppState extends ChangeNotifier {
           sessionId: sessionId,
           type: 'escrow_hold',
           amount: totalAmount,
-          description: 'Escrow hold for $subject session with ${tutor.displayName}',
+          description: isDirectPay
+              ? 'Direct $paymentMethod escrow hold for $subject session with ${tutor.displayName}'
+              : 'Escrow hold for $subject session with ${tutor.displayName}',
           status: 'completed',
           createdAt: DateTime.now(),
         ),
@@ -1524,11 +2049,26 @@ class AppState extends ChangeNotifier {
             durationMinutes: safeDuration,
             hourlyRate: tutor.hourlyRate,
             feePercent: lockedFeePercent,
+            paymentMethod: paymentMethod,
           )
           .catchError((_) => null);
     }
 
     return true;
+  }
+
+  final Map<String, List<({DateTime scheduledAt, int durationMinutes})>>
+      _remoteBusySlotsByTutor = {};
+
+  Future<void> loadTutorBusySlots(String tutorId) async {
+    if (!tutoringRepo.isConnected) return;
+    final slots = await tutoringRepo.fetchTutorBusySlots(
+      tutorId,
+      from: DateTime.now().subtract(const Duration(days: 1)),
+      to: DateTime.now().add(const Duration(days: 21)),
+    );
+    _remoteBusySlotsByTutor[tutorId] = slots;
+    notifyListeners();
   }
 
   TutoringSession? findTutorScheduleConflict(
@@ -1537,16 +2077,33 @@ class AppState extends ChangeNotifier {
     int durationMinutes, {
     String? excludeSessionId,
   }) {
-    final safeDur = durationMinutes > 0 ? durationMinutes : 45;
+    final safeDur = durationMinutes > 0 ? durationMinutes : 60;
     final endAt = startAt.add(Duration(minutes: safeDur));
     for (final s in sessions) {
       if (s.tutorId != tutorId) continue;
       if (excludeSessionId != null && s.id == excludeSessionId) continue;
       if (s.status != 'accepted') continue;
       final sStart = s.scheduledAt;
-      final sEnd = sStart.add(Duration(minutes: s.durationMinutes > 0 ? s.durationMinutes : 45));
+      final sEnd = sStart.add(Duration(minutes: s.durationMinutes > 0 ? s.durationMinutes : 60));
       if (startAt.isBefore(sEnd) && endAt.isAfter(sStart)) {
         return s;
+      }
+    }
+    for (final b in _remoteBusySlotsByTutor[tutorId] ?? const []) {
+      final bEnd = b.scheduledAt.add(Duration(minutes: b.durationMinutes > 0 ? b.durationMinutes : 60));
+      if (startAt.isBefore(bEnd) && endAt.isAfter(b.scheduledAt)) {
+        return TutoringSession(
+          id: 'busy_${b.scheduledAt.millisecondsSinceEpoch}',
+          tutorId: tutorId,
+          tutorName: 'Tutor',
+          studentId: '',
+          studentName: 'Another student',
+          subject: '',
+          description: '',
+          scheduledAt: b.scheduledAt,
+          durationMinutes: b.durationMinutes,
+          status: 'accepted',
+        );
       }
     }
     return null;
@@ -1565,6 +2122,33 @@ class AppState extends ChangeNotifier {
           s.scheduledAt.month == date.month &&
           s.scheduledAt.day == date.day;
     }).toList();
+
+    for (final b in _remoteBusySlotsByTutor[tutorId] ?? const []) {
+      final sameDay = b.scheduledAt.year == date.year &&
+          b.scheduledAt.month == date.month &&
+          b.scheduledAt.day == date.day;
+      if (!sameDay) continue;
+      final alreadyInSessions = list.any(
+        (s) => s.scheduledAt.isAtSameMomentAs(b.scheduledAt),
+      );
+      if (!alreadyInSessions) {
+        list.add(
+          TutoringSession(
+            id: 'busy_${b.scheduledAt.millisecondsSinceEpoch}',
+            tutorId: tutorId,
+            tutorName: 'Tutor',
+            studentId: '',
+            studentName: 'Booked',
+            subject: '',
+            description: '',
+            scheduledAt: b.scheduledAt,
+            durationMinutes: b.durationMinutes,
+            status: 'accepted',
+          ),
+        );
+      }
+    }
+
     list.sort((a, b) => a.scheduledAt.compareTo(b.scheduledAt));
     return list;
   }
@@ -1616,6 +2200,10 @@ class AppState extends ChangeNotifier {
     );
     errorMessage = null;
     notifyListeners();
+
+    if (tutoringRepo.isConnected) {
+      tutoringRepo.rescheduleSession(sessionId, newScheduledAt).catchError((_) => null);
+    }
     return true;
   }
 
@@ -1667,6 +2255,12 @@ class AppState extends ChangeNotifier {
     }
     if (session.paymentStatus == 'released' ||
         session.paymentStatus == 'refunded') {
+      return false;
+    }
+    if (currentUserId != null &&
+        currentUserId == session.tutorId &&
+        !(currentUser?.isAdmin ?? false)) {
+      setError('Only the student can mark the session complete to release escrow.');
       return false;
     }
 
@@ -1738,6 +2332,8 @@ class AppState extends ChangeNotifier {
       session.tutorId,
       (p) => p.copyWith(sessionCount: p.sessionCount + 1),
     );
+    _awardXpToCurrentUser(50);
+    _recomputeAchievements();
 
     errorMessage = null;
     notifyListeners();
@@ -1938,7 +2534,11 @@ class AppState extends ChangeNotifier {
     return true;
   }
 
-  bool requestTutorWithdrawal(double amount, {String account = 'GCash'}) {
+  bool requestTutorWithdrawal(
+    double amount, {
+    String account = 'GCash',
+    String? payoutQrUrl,
+  }) {
     if (currentUser == null) {
       setError('Sign in required to request withdrawal.');
       return false;
@@ -1992,6 +2592,7 @@ class AppState extends ChangeNotifier {
         type: 'withdrawal',
         amount: safeAmount,
         description: 'Withdrawal request to $account',
+        payoutQrUrl: payoutQrUrl,
         status: 'pending',
         createdAt: DateTime.now(),
       ),
@@ -2002,7 +2603,11 @@ class AppState extends ChangeNotifier {
 
     if (walletRepo.isConnected) {
       walletRepo
-          .requestWithdrawal(amount: safeAmount, account: account)
+          .requestWithdrawal(
+            amount: safeAmount,
+            account: account,
+            payoutQrUrl: payoutQrUrl,
+          )
           .catchError((_) => null);
     }
     return true;
@@ -2177,6 +2782,9 @@ class AppState extends ChangeNotifier {
     String? attachmentTitle,
     String? attachmentType,
     String? attachmentUrl,
+    String? replyToMessageId,
+    String? replyToSenderName,
+    String? replyToBody,
   }) {
     final newMsg = ChatMessage(
       id: 'msg_${DateTime.now().millisecondsSinceEpoch}',
@@ -2189,41 +2797,203 @@ class AppState extends ChangeNotifier {
       attachmentType: attachmentType,
       attachmentUrl: attachmentUrl,
       createdAt: DateTime.now(),
+      status: tutoringRepo.isConnected ? 'sent' : 'delivered',
+      replyToMessageId: replyToMessageId,
+      replyToSenderName: replyToSenderName,
+      replyToBody: replyToBody,
     );
     chatMessages.add(newMsg);
 
     if (messageType == 'material' && attachmentTitle != null) {
       final sessionMatch = sessions.where((s) => s.id == sessionId);
       final subject = sessionMatch.isNotEmpty ? sessionMatch.first.subject : 'General';
+      _recomputeAchievements();
       addResource(
         title: attachmentTitle,
         subject: subject,
         resourceType: attachmentType ?? 'Notes',
         fileUrl: attachmentUrl ?? 'https://umindanao.edu.ph/files/material.pdf',
       );
-      return;
+    } else {
+      notifyListeners();
     }
 
+    if (tutoringRepo.isConnected && currentUserId != null) {
+      tutoringRepo
+          .sendMessage(
+            sessionId: sessionId,
+            senderId: currentUserId!,
+            text: text,
+            messageType: messageType,
+            isCodeSnippet: messageType == 'code',
+            attachmentTitle: attachmentTitle,
+            attachmentType: attachmentType,
+            attachmentUrl: attachmentUrl,
+            replyToMessageId: replyToMessageId,
+            replyToSenderName: replyToSenderName,
+            replyToBody: replyToBody,
+            rethrowOnError: true,
+          )
+          .then((saved) {
+            if (saved == null) return;
+            final alreadyHasSaved = chatMessages.any((m) => m.id == saved.id);
+            final tempIdx = chatMessages.indexWhere((m) => m.id == newMsg.id);
+            if (alreadyHasSaved) {
+              if (tempIdx != -1) {
+                chatMessages.removeAt(tempIdx);
+                notifyListeners();
+              }
+            } else if (tempIdx != -1) {
+              chatMessages[tempIdx] = saved;
+              notifyListeners();
+            }
+          })
+          .catchError((Object e) {
+            reportBackendWriteError(e, actionLabel: 'Send message');
+            return null;
+          });
+    }
+  }
+
+  bool editChatMessage(String messageId, String newBody) {
+    final trimmed = newBody.trim();
+    if (trimmed.isEmpty) return false;
+    final idx = chatMessages.indexWhere((m) => m.id == messageId);
+    if (idx == -1) return false;
+    final existing = chatMessages[idx];
+    if (currentUserId != null && existing.senderId != currentUserId) return false;
+    if (existing.messageType == 'system' || existing.messageType == 'material') {
+      return false;
+    }
+
+    chatMessages[idx] = existing.copyWith(
+      body: trimmed,
+      isEdited: true,
+      editedAt: DateTime.now(),
+    );
     notifyListeners();
 
     if (tutoringRepo.isConnected && currentUserId != null) {
-      tutoringRepo.sendMessage(
+      tutoringRepo
+          .editMessage(
+            messageId: messageId,
+            senderId: currentUserId!,
+            newText: trimmed,
+          )
+          .catchError((_) => null);
+    }
+    return true;
+  }
+
+  bool markAttachmentHelpful(String messageId) {
+    final idx = chatMessages.indexWhere((m) => m.id == messageId);
+    if (idx == -1) return false;
+    final msg = chatMessages[idx];
+    if (msg.messageType != 'material' || msg.isHelpful) return false;
+    if (currentUserId != null && msg.senderId == currentUserId) return false;
+
+    chatMessages[idx] = msg.copyWith(isHelpful: true);
+    _updatePerson(
+      msg.senderId,
+      (p) => p.copyWith(
+        xp: p.xp + 20,
+        campusPoints: p.campusPoints + 5,
+      ),
+    );
+    notifyListeners();
+
+    if (tutoringRepo.isConnected) {
+      tutoringRepo.markAttachmentHelpful(messageId).catchError((_) => null);
+    }
+    return true;
+  }
+
+  void markChatMessagesSeen(String sessionId) {
+    final viewerId = currentUserId;
+    if (viewerId == null) return;
+    var changed = false;
+    final now = DateTime.now();
+    for (var i = 0; i < chatMessages.length; i++) {
+      final m = chatMessages[i];
+      if (m.sessionId == sessionId &&
+          m.senderId != viewerId &&
+          m.status != 'seen') {
+        chatMessages[i] = m.copyWith(status: 'seen', seenAt: now);
+        changed = true;
+      }
+    }
+    if (changed) {
+      notifyListeners();
+    }
+    if (tutoringRepo.isConnected) {
+      tutoringRepo.markSessionMessagesSeen(
         sessionId: sessionId,
-        senderId: currentUserId!,
-        text: text,
-        isCodeSnippet: messageType == 'code',
-      ).catchError((_) => null);
+        viewerId: viewerId,
+      );
     }
   }
 
   void subscribeToChat(String sessionId) {
     if (tutoringRepo.isConnected) {
+      // Load saved chat history from Supabase for this session (and all peer sessions)
+      final targetSession = sessions.where((s) => s.id == sessionId).firstOrNull;
+      final sessionIdsToLoad = targetSession != null
+          ? sessions
+              .where((s) =>
+                  s.tutorId == targetSession.tutorId &&
+                  s.studentId == targetSession.studentId)
+              .map((s) => s.id)
+              .toSet()
+          : <String>{sessionId};
+      for (final sid in sessionIdsToLoad) {
+        tutoringRepo.fetchChatMessages(sid).then((fetched) {
+          if (fetched.isEmpty) return;
+          var changed = false;
+          for (final msg in fetched) {
+            final idx = chatMessages.indexWhere((m) => m.id == msg.id);
+            if (idx == -1) {
+              chatMessages.add(msg);
+              changed = true;
+            }
+          }
+          if (changed) {
+            chatMessages.sort((a, b) => a.createdAt.compareTo(b.createdAt));
+            notifyListeners();
+          }
+        }).catchError((_) {});
+      }
+
       tutoringRepo.subscribeToChatMessages(
         sessionId: sessionId,
         onMessageReceived: (message) {
-          final exists = chatMessages.any((m) => m.id == message.id);
-          if (!exists) {
-            chatMessages.add(message);
+          if (chatMessages.any((m) => m.id == message.id)) return;
+          final optimisticIdx = chatMessages.indexWhere(
+            (m) =>
+                m.id.startsWith('msg_') &&
+                m.sessionId == message.sessionId &&
+                m.senderId == message.senderId &&
+                m.body == message.body &&
+                message.createdAt.difference(m.createdAt).inSeconds.abs() <= 30,
+          );
+          if (optimisticIdx != -1) {
+            chatMessages[optimisticIdx] = message;
+            notifyListeners();
+            return;
+          }
+          chatMessages.add(message);
+          notifyListeners();
+        },
+        onMessageUpdated: (updated) {
+          final idx = chatMessages.indexWhere((m) => m.id == updated.id);
+          if (idx != -1) {
+            chatMessages[idx] = chatMessages[idx].copyWith(
+              body: updated.body,
+              isEdited: updated.isEdited,
+              editedAt: updated.editedAt,
+              isHelpful: updated.isHelpful,
+              status: updated.status,
+              seenAt: updated.seenAt,
+            );
             notifyListeners();
           }
         },
@@ -2280,8 +3050,8 @@ class AppState extends ChangeNotifier {
     if (peerId == null) return false;
     final onlineSet = _onlineUsersBySession[sessionId];
     if (onlineSet != null && onlineSet.contains(peerId)) return true;
-    final tutor = tutors.where((t) => t.id == peerId).firstOrNull;
-    if (tutor != null && tutor.isOnline) return true;
+    final person = personForUser(peerId);
+    if (person != null && person.isOnline) return true;
     return false;
   }
 
@@ -2332,9 +3102,7 @@ class AppState extends ChangeNotifier {
       createdAt: DateTime.now(),
     );
     resources.insert(0, newRes);
-    if (currentUser != null) {
-      currentUser = currentUser!.copyWith(xp: currentUser!.xp + 25);
-    }
+    _awardXpToCurrentUser(25);
     notifyListeners();
 
     if (resourceRepo.isConnected && currentUserId != null) {
@@ -2508,6 +3276,27 @@ class AppState extends ChangeNotifier {
       createdAt: DateTime.now(),
     );
     reports.insert(0, report);
+    if (targetType == 'question') {
+      final qIdx = questions.indexWhere((q) => q.id == targetId);
+      if (qIdx != -1) {
+        final q = questions[qIdx];
+        final nextFlags = q.flagCount + 1;
+        final nextFlagged = q.isFlagged || nextFlags >= 3;
+        questions[qIdx] = q.copyWith(
+          flagCount: nextFlags,
+          isFlagged: nextFlagged,
+        );
+        if (adminRepo.isConnected) {
+          adminRepo
+              .setQuestionFlagStatus(
+                targetId,
+                isFlagged: nextFlagged,
+                flagCount: nextFlags,
+              )
+              .catchError((_) {});
+        }
+      }
+    }
     notifyListeners();
     if (adminRepo.isConnected && currentUserId != null) {
       adminRepo
@@ -2525,7 +3314,7 @@ class AppState extends ChangeNotifier {
   }
 
   void dismissReport(String id) {
-    if (!(currentUser?.isAdmin ?? false)) return;
+    if (!(currentUser?.canModerate ?? false)) return;
     final idx = reports.indexWhere((r) => r.id == id);
     if (idx != -1) {
       final r = reports[idx];
@@ -2540,6 +3329,17 @@ class AppState extends ChangeNotifier {
         status: 'dismissed',
         createdAt: r.createdAt,
       );
+      if (r.targetType == 'question') {
+        final qIdx = questions.indexWhere((q) => q.id == r.targetId);
+        if (qIdx != -1) {
+          questions[qIdx] = questions[qIdx].copyWith(isFlagged: false, flagCount: 0);
+          if (adminRepo.isConnected) {
+            adminRepo
+                .setQuestionFlagStatus(r.targetId, isFlagged: false, flagCount: 0)
+                .catchError((_) {});
+          }
+        }
+      }
       notifyListeners();
       if (adminRepo.isConnected) {
         adminRepo
@@ -2551,8 +3351,56 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  void removeReportedContent(String id) {
+  void warnReportedAuthor(String reportId) {
+    if (!(currentUser?.canModerate ?? false)) return;
+    final idx = reports.indexWhere((r) => r.id == reportId);
+    if (idx == -1) return;
+    final r = reports[idx];
+    String? authorId;
+    if (r.targetType == 'question') {
+      authorId = questions.where((q) => q.id == r.targetId).firstOrNull?.authorId;
+    } else if (r.targetType == 'answer') {
+      authorId = answers.where((a) => a.id == r.targetId).firstOrNull?.authorId;
+    }
+    if (authorId != null && authorId.isNotEmpty) {
+      notifications.insert(
+        0,
+        AppNotification(
+          id: _uniqueId('notif'),
+          recipientId: authorId,
+          actorId: currentUserId ?? 'moderator',
+          actorName: 'Campus Moderator',
+          type: 'system',
+          payload: {
+            'message':
+                '⚠ Moderator Warning: Your ${r.targetType} was flagged for "${r.reason}". Please follow campus guidelines.',
+          },
+          createdAt: DateTime.now(),
+        ),
+      );
+      notifyListeners();
+    }
+  }
+
+  void toggleModeratorRole(String userId) {
     if (!(currentUser?.isAdmin ?? false)) return;
+    final adminIdx = _adminUsers.indexWhere((u) => u.id == userId);
+    if (adminIdx == -1) return;
+    final nextMod = !_adminUsers[adminIdx].isModerator;
+    _adminUsers[adminIdx] = _adminUsers[adminIdx].copyWith(isModerator: nextMod);
+    _updatePerson(userId, (p) => p.copyWith(isModerator: nextMod));
+    notifyListeners();
+    if (adminRepo.isConnected) {
+      adminRepo
+          .setModeratorRole(userId, nextMod, rethrowOnError: true)
+          .catchError((Object e) {
+            reportBackendWriteError(e, actionLabel: 'Moderator role update');
+          });
+    }
+  }
+
+  void removeReportedContent(String id) {
+    if (!(currentUser?.canModerate ?? false)) return;
     final idx = reports.indexWhere((r) => r.id == id);
     if (idx != -1) {
       final r = reports[idx];
@@ -2595,6 +3443,10 @@ class AppState extends ChangeNotifier {
   void dispose() {
     _cancelAutoReconnect();
     _reconnectedBannerTimer?.cancel();
+    _unsubscribeProfiles?.call();
+    _unsubscribeProfiles = null;
+    _unsubscribeFeed?.call();
+    _unsubscribeFeed = null;
     super.dispose();
   }
 }

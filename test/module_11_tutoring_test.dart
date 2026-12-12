@@ -130,16 +130,20 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.textContaining('1 hr per session · Mon, Wed, Fri'), findsOneWidget);
-      expect(find.text('Escrow Hold (1 hr @ ₱200/hr)'), findsOneWidget);
+      expect(find.text('Escrow Hold via GCash (1 hr @ ₱200/hr)'), findsOneWidget);
       expect(find.text('₱200.00'), findsOneWidget);
       expect(find.byKey(const Key('tutor_hourly_slot_list')), findsOneWidget);
       expect(find.byKey(const Key('hourly_slot_0')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('request_pay_Maya')));
+      await tester.pump();
+      expect(find.text('Escrow Hold via Maya (1 hr @ ₱200/hr)'), findsOneWidget);
 
       await tester.enterText(
         find.byType(TextField).last,
         'Need help with Dijkstra algorithm runtime proof.',
       );
-      final confirmBtn = find.text('Confirm Tutoring Request →');
+      final confirmBtn = find.text('Pay ₱200.00 via Maya & Confirm →');
       await tester.ensureVisible(confirmBtn);
       await tester.pumpAndSettle();
       await tester.tap(confirmBtn);

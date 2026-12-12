@@ -1,3 +1,5 @@
+import 'dart:convert';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../core/constants/academic_catalog.dart';
@@ -10,6 +12,7 @@ import '../../core/widgets/aqentra_bottom_sheet.dart';
 import '../../core/widgets/aqentra_button.dart';
 import '../../core/widgets/aqentra_text_field.dart';
 import '../../core/widgets/network_status_widgets.dart';
+import '../../core/widgets/question_image_gallery.dart';
 import '../../core/widgets/searchable_subject_picker.dart';
 import '../../core/widgets/star_rating_row.dart';
 import '../../core/widgets/status_pill.dart';
@@ -40,8 +43,12 @@ class TutoringDirectoryScreen extends StatefulWidget {
 }
 
 class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
+  static const int _tutorPageSize = 10;
   String _selectedSubject = 'All';
   bool _onlineOnly = false;
+  bool _freeOnly = false;
+  String _sortBy = 'Online First';
+  int _visibleTutorCount = _tutorPageSize;
   String _searchQuery = '';
   int? _activeSegment;
   final TextEditingController _searchController = TextEditingController();
@@ -97,7 +104,7 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
       title: 'Request Tutoring with ${tutor.displayName}',
       child: RequestTutoringSheetContent(
         tutor: tutor,
-        onSubmit: (subject, desc, durationMinutes, scheduledAt, isFlexible) {
+        onSubmit: (subject, desc, durationMinutes, scheduledAt, isFlexible, paymentMethod) {
           final appState = AqentraScope.of(context);
           final ok = appState.requestTutoring(
             tutorId: tutor.id,
@@ -106,8 +113,9 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
             scheduledAt: scheduledAt,
             durationMinutes: durationMinutes,
             isFlexibleSchedule: isFlexible,
+            paymentMethod: paymentMethod,
           );
-          if (!mounted) return;
+          if (!mounted) return false;
           if (ok) {
             Navigator.of(context).pop();
             ScaffoldMessenger.of(context).showSnackBar(
@@ -120,18 +128,8 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
                 behavior: SnackBarBehavior.floating,
               ),
             );
-          } else {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(
-                  appState.errorMessage ?? 'Unable to submit tutoring request.',
-                  style: const TextStyle(color: Colors.white),
-                ),
-                backgroundColor: AppColors.coral,
-                behavior: SnackBarBehavior.floating,
-              ),
-            );
           }
+          return ok;
         },
       ),
     );
@@ -144,6 +142,8 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
           : '',
     );
     var selectedAccount = 'GCash';
+    String? payoutQrUrl;
+    String? qrFileName;
     String? error;
 
     await showDialog<void>(
@@ -193,6 +193,86 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
                     if (val != null) setDialogState(() => selectedAccount = val);
                   },
                 ),
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: payoutQrUrl != null
+                          ? AppColors.emerald.withValues(alpha: 0.5)
+                          : AppColors.slateLight,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      if (payoutQrUrl != null)
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(8),
+                          child: QuestionImageGallery.buildImageWidget(
+                            payoutQrUrl!,
+                            width: 44,
+                            height: 44,
+                            fit: BoxFit.cover,
+                          ),
+                        )
+                      else
+                        const Icon(Icons.qr_code_2_rounded, size: 32, color: AppColors.slate),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              qrFileName ?? 'Payout QR Code ($selectedAccount)',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: primaryText,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            Text(
+                              payoutQrUrl != null
+                                  ? 'QR attached for admin scan'
+                                  : 'Optional: upload QR for faster payout',
+                              style: TextStyle(fontSize: 11, color: mutedText),
+                            ),
+                          ],
+                        ),
+                      ),
+                      TextButton(
+                        key: const Key('withdraw_upload_qr_btn'),
+                        onPressed: () async {
+                          try {
+                            final result = await FilePicker.pickFiles(
+                              type: FileType.image,
+                            );
+                            if (result.isEmpty) return;
+                            final file = result.first;
+                            final bytes = await file.xFile.readAsBytes();
+                            if (bytes.isEmpty) return;
+                            if (bytes.length > 5 * 1024 * 1024) {
+                              setDialogState(() => error = 'QR image must be 5 MB or smaller.');
+                              return;
+                            }
+                            final ext = (file.extension ?? 'png').toLowerCase();
+                            final mime = ext == 'jpg' || ext == 'jpeg' ? 'jpeg' : ext;
+                            setDialogState(() {
+                              payoutQrUrl = 'data:image/$mime;base64,${base64Encode(bytes)}';
+                              qrFileName = file.name;
+                              error = null;
+                            });
+                          } catch (_) {
+                            setDialogState(() => error = 'Unable to pick QR image.');
+                          }
+                        },
+                        child: Text(payoutQrUrl != null ? 'Change' : 'Upload QR'),
+                      ),
+                    ],
+                  ),
+                ),
                 if (error != null) ...[
                   const SizedBox(height: 8),
                   Text(error!, style: const TextStyle(color: AppColors.coral, fontSize: 12)),
@@ -209,7 +289,11 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
                 style: FilledButton.styleFrom(backgroundColor: AppColors.blurple),
                 onPressed: () {
                   final amt = double.tryParse(controller.text.trim()) ?? 0;
-                  final ok = appState.requestTutorWithdrawal(amt, account: selectedAccount);
+                  final ok = appState.requestTutorWithdrawal(
+                    amt,
+                    account: selectedAccount,
+                    payoutQrUrl: payoutQrUrl,
+                  );
                   if (ok) {
                     Navigator.of(ctx).pop();
                     if (!mounted) return;
@@ -277,12 +361,28 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
       if (user != null && t.id == user.id) return false;
       final matchesSubject = _selectedSubject == 'All' || t.subjects.contains(_selectedSubject);
       final matchesOnline = !_onlineOnly || t.isOnline;
+      final matchesFree = !_freeOnly || t.isFreeVolunteer;
       final matchesQuery = _searchQuery.isEmpty ||
           t.displayName.toLowerCase().contains(_searchQuery.toLowerCase()) ||
           (t.schoolName?.toLowerCase().contains(_searchQuery.toLowerCase()) ?? false) ||
           t.subjects.any((s) => s.toLowerCase().contains(_searchQuery.toLowerCase()));
-      return matchesSubject && matchesOnline && matchesQuery;
+      return matchesSubject && matchesOnline && matchesFree && matchesQuery;
     }).toList();
+
+    filteredTutors.sort((a, b) {
+      switch (_sortBy) {
+        case 'Top Rated':
+          return b.rating.compareTo(a.rating);
+        case 'Lowest Rate':
+          return a.hourlyRate.compareTo(b.hourlyRate);
+        case 'Most Sessions':
+          return b.sessionCount.compareTo(a.sessionCount);
+        case 'Online First':
+        default:
+          if (a.isOnline != b.isOnline) return a.isOnline ? -1 : 1;
+          return b.rating.compareTo(a.rating);
+      }
+    });
 
     return Scaffold(
       backgroundColor: canvasColor,
@@ -346,7 +446,10 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
                       child: InkWell(
                         key: const Key('tutors_seg_desk'),
                         borderRadius: BorderRadius.circular(10),
-                        onTap: () => setState(() => _activeSegment = 1),
+                        onTap: () {
+                          setState(() => _activeSegment = 1);
+                          appState.refresh();
+                        },
                         child: Container(
                           padding: const EdgeInsets.symmetric(vertical: 9),
                           decoration: BoxDecoration(
@@ -646,7 +749,7 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
                       ),
                       const SizedBox(height: 12),
                       Text(
-                        'Durations: ${user.supportedDurations.join(', ')} min',
+                        'Session length: 1 hr per session',
                         key: const Key('tutor_desk_durations_text'),
                         style: TextStyle(
                           fontSize: 11.5,
@@ -813,14 +916,29 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
-                              'EARNED PAYOUTS',
-                              style: TextStyle(
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: 0.4,
-                                color: mutedTextColor,
-                              ),
+                            Row(
+                              children: [
+                                Text(
+                                  'EARNED PAYOUTS',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w800,
+                                    letterSpacing: 0.4,
+                                    color: mutedTextColor,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                InkWell(
+                                  key: const Key('tutor_desk_refresh_payouts_btn'),
+                                  borderRadius: BorderRadius.circular(8),
+                                  onTap: () => appState.refresh(),
+                                  child: Icon(
+                                    Icons.refresh_rounded,
+                                    size: 14,
+                                    color: mutedTextColor,
+                                  ),
+                                ),
+                              ],
                             ),
                             const SizedBox(height: 2),
                             Text(
@@ -831,28 +949,56 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
                                 color: primaryTextColor,
                               ),
                             ),
-                            Text(
-                              'Min ₱100 · From paid sessions',
-                              style: TextStyle(fontSize: 11, color: mutedTextColor),
+                            Builder(
+                              builder: (ctx) {
+                                final pendingAmount = appState.currentUserTransactions
+                                    .where((t) => t.type == 'withdrawal' && t.status == 'pending')
+                                    .fold<double>(0.0, (sum, t) => sum + t.amount);
+                                if (pendingAmount > 0) {
+                                  return Padding(
+                                    padding: const EdgeInsets.only(top: 2),
+                                    child: Text(
+                                      '⏳ ₱${pendingAmount.toStringAsFixed(2)} pending admin approval',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: isDark ? AppColors.amber : AppColors.amberDark,
+                                      ),
+                                    ),
+                                  );
+                                }
+                                return Text(
+                                  'Min ₱100 · From paid sessions',
+                                  style: TextStyle(fontSize: 11, color: mutedTextColor),
+                                );
+                              },
                             ),
                           ],
                         ),
                       ),
                       const SizedBox(width: 10),
-                      FilledButton(
-                        key: const Key('tutor_desk_withdraw_btn'),
-                        style: FilledButton.styleFrom(
-                          backgroundColor: AppColors.emerald,
-                          foregroundColor: Colors.white,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                        ),
-                        onPressed: () => _openWithdrawDialog(appState, user),
-                        child: const Text(
-                          'Cash out',
-                          style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5),
-                        ),
+                      Builder(
+                        builder: (ctx) {
+                          final hasPendingWithdrawal = appState.currentUserTransactions
+                              .any((t) => t.type == 'withdrawal' && t.status == 'pending');
+                          return FilledButton(
+                            key: const Key('tutor_desk_withdraw_btn'),
+                            style: FilledButton.styleFrom(
+                              backgroundColor: hasPendingWithdrawal
+                                  ? AppColors.amberDark
+                                  : AppColors.emerald,
+                              foregroundColor: Colors.white,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                            onPressed: () => _openWithdrawDialog(appState, user),
+                            child: Text(
+                              hasPendingWithdrawal ? 'Pending' : 'Cash out',
+                              style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5),
+                            ),
+                          );
+                        },
                       ),
                     ],
                   ),
@@ -1096,41 +1242,48 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
             ],
           ),
           const SizedBox(height: 10),
-          Row(
-            children: [
-              AqentraAvatar(
-                imageUrl: session.studentAvatar,
-                name: studentName,
-                radius: 20,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      studentName,
-                      style: AppTypography.titleMedium.copyWith(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
-                        color: primaryTextColor,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    Text(
-                      '${session.subject} · ${_formatSchedule(session.scheduledAt)} · ${session.durationMinutes} min',
-                      style: AppTypography.bodySmall.copyWith(
-                        fontSize: 12,
-                        color: mutedTextColor,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ],
+          InkWell(
+            borderRadius: BorderRadius.circular(10),
+            onTap: session.studentId.isNotEmpty
+                ? () => _navigateTo('/profile/${session.studentId}')
+                : null,
+            child: Row(
+              children: [
+                AqentraAvatar(
+                  imageUrl: session.studentAvatar,
+                  name: studentName,
+                  radius: 20,
+                  equippedCosmetic: appState.cosmeticForUser(session.studentId),
                 ),
-              ),
-            ],
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        studentName,
+                        style: AppTypography.titleMedium.copyWith(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                          color: primaryTextColor,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      Text(
+                        '${session.subject} · ${_formatSchedule(session.scheduledAt)} · ${session.durationMinutes} min',
+                        style: AppTypography.bodySmall.copyWith(
+                          fontSize: 12,
+                          color: mutedTextColor,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
           ),
           const SizedBox(height: 10),
           Container(
@@ -1255,71 +1408,28 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
               ],
             ),
           ] else if (isAccepted)
-            Row(
-              children: [
-                Expanded(
-                  child: InkWell(
-                    key: Key('tutor_req_chat_${session.id}'),
-                    borderRadius: BorderRadius.circular(12),
-                    onTap: () => _navigateTo('/chat/${session.id}'),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(vertical: 10),
-                      decoration: BoxDecoration(
-                        color: AppColors.emerald.withValues(alpha: isDark ? 0.18 : 0.12),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: AppColors.emerald.withValues(alpha: 0.4)),
-                      ),
-                      child: Text(
-                        'Open Session Chat →',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w700,
-                          color: isDark ? AppColors.emerald : AppColors.emeraldDark,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                InkWell(
-                  key: Key('tutor_req_complete_${session.id}'),
+            InkWell(
+              key: Key('tutor_req_chat_${session.id}'),
+              borderRadius: BorderRadius.circular(12),
+              onTap: () => _navigateTo('/chat/${session.id}'),
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                decoration: BoxDecoration(
+                  color: AppColors.emerald.withValues(alpha: isDark ? 0.18 : 0.12),
                   borderRadius: BorderRadius.circular(12),
-                  onTap: () {
-                    final ok = appState.completeTutoringSession(session.id);
-                    if (ok && mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            session.isPaid
-                                ? 'Session completed! +₱${session.tutorPayout.toStringAsFixed(0)} released to wallet.'
-                                : 'Session marked as completed!',
-                            style: const TextStyle(color: Colors.white),
-                          ),
-                          backgroundColor: AppColors.emeraldDark,
-                          behavior: SnackBarBehavior.floating,
-                        ),
-                      );
-                    }
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                    decoration: BoxDecoration(
-                      color: AppColors.blurple.withValues(alpha: isDark ? 0.2 : 0.1),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: AppColors.blurple.withValues(alpha: 0.35)),
-                    ),
-                    child: const Text(
-                      'Complete ✓',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.blurple,
-                      ),
-                    ),
+                  border: Border.all(color: AppColors.emerald.withValues(alpha: 0.4)),
+                ),
+                child: Text(
+                  'Open Session Chat →',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: isDark ? AppColors.emerald : AppColors.emeraldDark,
                   ),
                 ),
-              ],
+              ),
             )
           else
             InkWell(
@@ -1459,7 +1569,10 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
                 // Search Field
                 TextField(
                   controller: _searchController,
-                  onChanged: (val) => setState(() => _searchQuery = val.trim()),
+                  onChanged: (val) => setState(() {
+                    _searchQuery = val.trim();
+                    _visibleTutorCount = _tutorPageSize;
+                  }),
                   style: TextStyle(color: primaryTextColor, fontSize: 14),
                   decoration: InputDecoration(
                     hintText: 'Search by tutor name, subject, or school…',
@@ -1503,7 +1616,10 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
                         subject: 'All',
                         isSelected: _selectedSubject == 'All',
                         showPrefixHash: false,
-                        onTap: () => setState(() => _selectedSubject = 'All'),
+                        onTap: () => setState(() {
+                          _selectedSubject = 'All';
+                          _visibleTutorCount = _tutorPageSize;
+                        }),
                       ),
                       const SizedBox(width: 8),
                       GestureDetector(
@@ -1561,7 +1677,10 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
                             subject: _selectedSubject,
                             isSelected: true,
                             showPrefixHash: true,
-                            onTap: () => setState(() => _selectedSubject = 'All'),
+                            onTap: () => setState(() {
+                          _selectedSubject = 'All';
+                          _visibleTutorCount = _tutorPageSize;
+                        }),
                           ),
                         ),
                       ...AcademicCatalog.mergeWithCustomSubjects([
@@ -1577,7 +1696,10 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
                             isSelected: isSel,
                             showPrefixHash: true,
                             emoji: emoji,
-                            onTap: () => setState(() => _selectedSubject = subj),
+                            onTap: () => setState(() {
+                              _selectedSubject = subj;
+                              _visibleTutorCount = _tutorPageSize;
+                            }),
                           ),
                         );
                       }),
@@ -1586,7 +1708,7 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
                 ),
                 const SizedBox(height: 10),
 
-                // Online Only Filter Switch Chip
+                // Online Only, Free Volunteer & Sort Row
                 Row(
                   children: [
                     FilterChip(
@@ -1607,7 +1729,10 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
                           const Text('Online Now'),
                         ],
                       ),
-                      onSelected: (val) => setState(() => _onlineOnly = val),
+                      onSelected: (val) => setState(() {
+                        _onlineOnly = val;
+                        _visibleTutorCount = _tutorPageSize;
+                      }),
                       backgroundColor: cardColor,
                       selectedColor: isDark
                           ? AppColors.emerald.withValues(alpha: 0.2)
@@ -1623,6 +1748,68 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
                         borderRadius: BorderRadius.circular(16),
                         side: BorderSide(
                           color: _onlineOnly ? AppColors.emerald : borderColor,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilterChip(
+                      key: const Key('tutors_free_only_chip'),
+                      selected: _freeOnly,
+                      showCheckmark: false,
+                      label: const Text('Free Volunteer'),
+                      onSelected: (val) => setState(() {
+                        _freeOnly = val;
+                        _visibleTutorCount = _tutorPageSize;
+                      }),
+                      backgroundColor: cardColor,
+                      selectedColor: AppColors.blurple.withValues(alpha: isDark ? 0.22 : 0.12),
+                      labelStyle: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: _freeOnly ? AppColors.blurple : primaryTextColor,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(16),
+                        side: BorderSide(
+                          color: _freeOnly ? AppColors.blurple : borderColor,
+                        ),
+                      ),
+                    ),
+                    const Spacer(),
+                    PopupMenuButton<String>(
+                      key: const Key('tutors_sort_menu'),
+                      initialValue: _sortBy,
+                      onSelected: (val) => setState(() {
+                        _sortBy = val;
+                        _visibleTutorCount = _tutorPageSize;
+                      }),
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(value: 'Online First', child: Text('Online First')),
+                        PopupMenuItem(value: 'Top Rated', child: Text('Top Rated')),
+                        PopupMenuItem(value: 'Lowest Rate', child: Text('Lowest Rate')),
+                        PopupMenuItem(value: 'Most Sessions', child: Text('Most Sessions')),
+                      ],
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                        decoration: BoxDecoration(
+                          color: cardColor,
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: borderColor),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.sort_rounded, size: 15, color: mutedTextColor),
+                            const SizedBox(width: 5),
+                            Text(
+                              _sortBy,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: primaryTextColor,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
@@ -1690,11 +1877,12 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
               ),
             ),
           )
-        else
+        else ...[
           SliverList(
             delegate: SliverChildBuilderDelegate(
               (context, index) {
-                final tutor = filteredTutors[index];
+                final visibleTutors = filteredTutors.take(_visibleTutorCount).toList();
+                final tutor = visibleTutors[index];
                 final reviewCount = AqentraScope.of(context).reviewsForTutor(tutor.id).length;
                 return TutorCard(
                   tutor: tutor,
@@ -1703,9 +1891,33 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
                   onRequest: () => _openRequestSheet(tutor),
                 );
               },
-              childCount: filteredTutors.length,
+              childCount: filteredTutors.length < _visibleTutorCount
+                  ? filteredTutors.length
+                  : _visibleTutorCount,
             ),
           ),
+          if (filteredTutors.length > _visibleTutorCount)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                child: OutlinedButton.icon(
+                  key: const Key('tutors_load_more_btn'),
+                  onPressed: () => setState(() => _visibleTutorCount += _tutorPageSize),
+                  icon: const Icon(Icons.expand_more_rounded, size: 18),
+                  label: Text(
+                    'Load More Tutors (${filteredTutors.length - _visibleTutorCount} remaining)',
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppColors.blurple,
+                    side: BorderSide(color: AppColors.blurple.withValues(alpha: 0.4)),
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                  ),
+                ),
+              ),
+            ),
+        ],
         const SliverToBoxAdapter(child: SizedBox(height: 40)),
       ],
     );
@@ -1714,12 +1926,13 @@ class _TutoringDirectoryScreenState extends State<TutoringDirectoryScreen> {
 
 class RequestTutoringSheetContent extends StatefulWidget {
   final Person tutor;
-  final void Function(
+  final bool Function(
     String subject,
     String description,
     int durationMinutes,
     DateTime scheduledAt,
     bool isFlexible,
+    String paymentMethod,
   ) onSubmit;
 
   const RequestTutoringSheetContent({
@@ -1735,10 +1948,10 @@ class RequestTutoringSheetContent extends StatefulWidget {
 class _RequestTutoringSheetContentState extends State<RequestTutoringSheetContent> {
   static const int _sessionDuration = 60;
   String? _selectedSubject;
-  String _schedMode = 'slot'; // 'slot' | 'flexible'
   late List<DateTime> _upcomingDays;
   late DateTime _selectedDate;
   int _startMinutes = 14 * 60;
+  String _paymentMethod = 'GCash';
   final _descController = TextEditingController();
   String? _error;
 
@@ -1757,6 +1970,11 @@ class _RequestTutoringSheetContentState extends State<RequestTutoringSheetConten
     _selectedDate = _upcomingDays.first;
     final parsedWindow = parseAqTimeWindow(widget.tutor.availableWindow);
     _startMinutes = parsedWindow?.$1 ?? 14 * 60;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        AqentraScope.of(context).loadTutorBusySlots(widget.tutor.id);
+      }
+    });
   }
 
   @override
@@ -1810,7 +2028,7 @@ class _RequestTutoringSheetContentState extends State<RequestTutoringSheetConten
     _snapStartToFirstAvailableSlot(hourlySlots);
 
     final hasFittingSlot = hourlySlots.any((s) => s.isAvailable);
-    final hasConflict = _schedMode == 'slot' && !hasFittingSlot;
+    final hasConflict = !hasFittingSlot;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -1827,84 +2045,31 @@ class _RequestTutoringSheetContentState extends State<RequestTutoringSheetConten
         ),
         const SizedBox(height: 14),
 
-        // Preferred Schedule (Pick 1-hr Slot vs Flexible in Chat)
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(
-              'Preferred Schedule',
-              style: AppTypography.titleMedium.copyWith(fontSize: 14, color: primaryText),
-            ),
-            InkWell(
-              key: const Key('request_sched_mode_toggle'),
-              borderRadius: BorderRadius.circular(8),
-              onTap: () => setState(() {
-                _schedMode = _schedMode == 'slot' ? 'flexible' : 'slot';
-                _error = null;
-              }),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                child: Text(
-                  _schedMode == 'slot' ? 'Or set Flexible →' : 'Pick specific time →',
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: AppColors.blurple,
-                  ),
-                ),
-              ),
-            ),
-          ],
+        // Preferred Schedule (Strict 1-hr Slot Picker)
+        Text(
+          'Preferred Schedule',
+          style: AppTypography.titleMedium.copyWith(fontSize: 14, color: primaryText),
         ),
         const SizedBox(height: 8),
 
-        if (_schedMode == 'slot') ...[
-          AqentraDateStrip(
-            dates: _upcomingDays,
-            selectedDate: _selectedDate,
-            tutorUsualDays: widget.tutor.availableDays,
-            onSelect: (d) => setState(() {
-              _selectedDate = d;
-              _error = null;
-            }),
-          ),
-          const SizedBox(height: 10),
-          TutorHourlySlotList(
-            slots: hourlySlots,
-            selectedStartMinutes: _startMinutes,
-            onSelectStartMinutes: (mins) => setState(() {
-              _startMinutes = mins;
-              _error = null;
-            }),
-          ),
-        ] else ...[
-          Container(
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: cardBg,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: borderColor),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Flexible — Coordinate in Chat',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w800,
-                    color: primaryText,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  'Send the request now and agree on a vacant hour with ${widget.tutor.displayName} inside Tutoring Chat.',
-                  style: TextStyle(fontSize: 11.5, color: mutedText),
-                ),
-              ],
-            ),
-          ),
-        ],
+        AqentraDateStrip(
+          dates: _upcomingDays,
+          selectedDate: _selectedDate,
+          tutorUsualDays: widget.tutor.availableDays,
+          onSelect: (d) => setState(() {
+            _selectedDate = d;
+            _error = null;
+          }),
+        ),
+        const SizedBox(height: 10),
+        TutorHourlySlotList(
+          slots: hourlySlots,
+          selectedStartMinutes: _startMinutes,
+          onSelectStartMinutes: (mins) => setState(() {
+            _startMinutes = mins;
+            _error = null;
+          }),
+        ),
         const SizedBox(height: 16),
 
         Text(
@@ -1931,8 +2096,69 @@ class _RequestTutoringSheetContentState extends State<RequestTutoringSheetConten
           hint: 'e.g. Preparing for midterm on graph theory and dynamic programming...',
           controller: _descController,
           maxLines: 3,
+          onChanged: (_) {
+            if (_error != null) setState(() => _error = null);
+          },
         ),
         const SizedBox(height: 14),
+
+        if (tutorRate > 0) ...[
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                'Payment Method (Demo)',
+                style: AppTypography.titleMedium.copyWith(fontSize: 13.5, color: primaryText),
+              ),
+              Text(
+                'Simulated · No real charge',
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w700,
+                  color: isDark ? AppColors.emerald : AppColors.emeraldDark,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              for (final method in const ['GCash', 'Maya', 'Bank', 'Wallet']) ...[
+                if (method != 'GCash') const SizedBox(width: 6),
+                Expanded(
+                  child: InkWell(
+                    key: Key('request_pay_$method'),
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () => setState(() {
+                      _paymentMethod = method;
+                      _error = null;
+                    }),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: _paymentMethod == method ? AppColors.blurple : cardBg,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: _paymentMethod == method ? AppColors.blurple : borderColor,
+                        ),
+                      ),
+                      child: Text(
+                        method,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w800,
+                          color: _paymentMethod == method ? Colors.white : primaryText,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 12),
+        ],
 
         // Escrow Hold Summary Row
         Container(
@@ -1948,7 +2174,7 @@ class _RequestTutoringSheetContentState extends State<RequestTutoringSheetConten
             children: [
               Text(
                 tutorRate > 0
-                    ? 'Escrow Hold (1 hr @ ₱${tutorRate.round()}/hr)'
+                    ? 'Escrow Hold via $_paymentMethod (1 hr @ ₱${tutorRate.round()}/hr)'
                     : 'Free Volunteer (1 hr)',
                 style: TextStyle(
                   fontSize: 12,
@@ -1980,7 +2206,11 @@ class _RequestTutoringSheetContentState extends State<RequestTutoringSheetConten
         ],
         const SizedBox(height: 16),
         AqentraButton(
-          label: hasConflict ? 'No Open Slots on This Day' : 'Confirm Tutoring Request →',
+          label: hasConflict
+              ? 'No Open Slots on This Day'
+              : (tutorRate > 0
+                  ? 'Pay ₱$estimatedCost.00 via $_paymentMethod & Confirm →'
+                  : 'Confirm Tutoring Request →'),
           variant: ButtonVariant.primary,
           isFullWidth: true,
           onPressed: hasConflict
@@ -1994,16 +2224,20 @@ class _RequestTutoringSheetContentState extends State<RequestTutoringSheetConten
                     setState(() => _error = 'Please provide a short description');
                     return;
                   }
-                  final targetTime = _schedMode == 'slot'
-                      ? _selectedStartDateTime
-                      : DateTime.now().add(const Duration(days: 1));
-                  widget.onSubmit(
+                  setState(() => _error = null);
+                  final ok = widget.onSubmit(
                     _selectedSubject!,
                     _descController.text.trim(),
                     _sessionDuration,
-                    targetTime,
-                    _schedMode == 'flexible',
+                    _selectedStartDateTime,
+                    false,
+                    tutorRate > 0 ? _paymentMethod : 'Free',
                   );
+                  if (!ok && mounted) {
+                    setState(() {
+                      _error = appState.errorMessage ?? 'Unable to submit tutoring request.';
+                    });
+                  }
                 },
         ),
       ],

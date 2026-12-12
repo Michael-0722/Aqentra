@@ -1,4 +1,5 @@
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../models/person_model.dart';
 import '../../models/wallet_transaction_model.dart';
 import '../services/supabase_service.dart';
 
@@ -80,12 +81,14 @@ class WalletRepository {
   Future<WalletTransaction?> requestWithdrawal({
     required double amount,
     String account = 'GCash',
+    String? payoutQrUrl,
   }) async {
     if (_client == null) return null;
     try {
       final res = await _client.rpc('request_tutor_withdrawal', params: {
         'p_amount': amount,
         'p_account': account,
+        if (payoutQrUrl != null) 'p_qr_url': payoutQrUrl,
       });
       if (res is Map<String, dynamic>) {
         return WalletTransaction.fromJson(res);
@@ -124,5 +127,28 @@ class WalletRepository {
     } catch (_) {
       return null;
     }
+  }
+
+  Future<Person?> purchaseShopItem({
+    required String userId,
+    required String itemId,
+    required int cost,
+    bool useCoins = false,
+    bool isCosmetic = false,
+    String? itemName,
+  }) async {
+    if (_client == null) return null;
+    final res = await _client.rpc('purchase_shop_item', params: {
+      'p_user_id': userId,
+      'p_item_id': itemId,
+      'p_cost': cost,
+      'p_use_coins': useCoins,
+      'p_is_cosmetic': isCosmetic,
+      if (itemName != null) 'p_item_name': itemName,
+    });
+    if (res is Map<String, dynamic>) {
+      return Person.fromJson(SupabaseService.hydrateProfileJson(res));
+    }
+    return null;
   }
 }

@@ -133,8 +133,14 @@ void main() {
       await tester.pumpWidget(
         AqentraScope(
           notifier: appState,
-          child: const MaterialApp(
-            home: TutoringChatScreen(sessionId: 'session_1'),
+          child: MaterialApp(
+            home: TutoringChatScreen(
+              sessionId: 'session_1',
+              onPickAttachment: () async => (
+                name: 'Graph Theory Lecture Slides.pptx',
+                path: null,
+              ),
+            ),
           ),
         ),
       );
@@ -142,30 +148,11 @@ void main() {
       await tester.tap(find.byKey(const Key('chat_attach_material_button')));
       await tester.pumpAndSettle();
 
-      expect(find.text('Share Study Material'), findsOneWidget);
-      expect(find.byKey(const Key('chat_material_type_Notes')), findsOneWidget);
-      expect(find.byKey(const Key('chat_material_type_PDFs')), findsOneWidget);
-      expect(find.byKey(const Key('chat_material_type_Slides')), findsOneWidget);
-
-      final sheetFields = find.descendant(
-        of: find.byType(BottomSheet),
-        matching: find.byType(TextField),
-      );
-      expect(sheetFields, findsNWidgets(2));
-      final urlField = tester.widget<TextField>(sheetFields.at(1));
-      expect(urlField.controller?.text, 'https://umindanao.edu.ph/files/session-notes.pdf');
-
-      // Submitting without a valid title shows validation error
-      await tester.tap(find.text('Share in Chat (+25 XP) →'));
-      await tester.pump();
-      expect(find.text('Title must be at least 4 characters'), findsOneWidget);
+      // Attachment is staged above composer and waits for Send
+      expect(find.byKey(const Key('chat_staged_attachment_chip')), findsOneWidget);
       expect(appState.chatMessages.length, initialMessagesCount);
 
-      // Select Slides and submit valid material
-      await tester.tap(find.byKey(const Key('chat_material_type_Slides')));
-      await tester.pump();
-      await tester.enterText(sheetFields.at(0), 'Graph Theory Lecture Slides');
-      await tester.tap(find.text('Share in Chat (+25 XP) →'));
+      await tester.tap(find.byKey(const Key('chat_send_button')));
       await tester.pump();
 
       expect(find.text('+25 Campus XP!'), findsOneWidget);
@@ -179,7 +166,7 @@ void main() {
       expect(appState.chatMessages.last.attachmentType, 'Slides');
       expect(
         appState.chatMessages.last.attachmentUrl,
-        'https://umindanao.edu.ph/files/session-notes.pdf',
+        'local://Graph Theory Lecture Slides.pptx',
       );
 
       expect(appState.resources.length, initialResourcesCount + 1);

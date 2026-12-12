@@ -9,6 +9,14 @@ class ChatMessage {
   final String? attachmentType; // Notes, PDFs, Slides
   final String? attachmentUrl;
   final DateTime createdAt;
+  final String status; // sent, delivered, seen
+  final DateTime? seenAt;
+  final String? replyToMessageId;
+  final String? replyToSenderName;
+  final String? replyToBody;
+  final bool isEdited;
+  final DateTime? editedAt;
+  final bool isHelpful;
 
   const ChatMessage({
     required this.id,
@@ -21,6 +29,14 @@ class ChatMessage {
     this.attachmentType,
     this.attachmentUrl,
     required this.createdAt,
+    this.status = 'delivered',
+    this.seenAt,
+    this.replyToMessageId,
+    this.replyToSenderName,
+    this.replyToBody,
+    this.isEdited = false,
+    this.editedAt,
+    this.isHelpful = false,
   });
 
   factory ChatMessage.fromJson(Map<String, dynamic> json) {
@@ -41,6 +57,24 @@ class ChatMessage {
           : (json['createdAt'] != null
               ? DateTime.tryParse(json['createdAt'].toString()) ?? DateTime.now()
               : DateTime.now()),
+      status: json['status'] as String? ?? 'delivered',
+      seenAt: json['seen_at'] != null
+          ? DateTime.tryParse(json['seen_at'].toString())
+          : (json['seenAt'] != null
+              ? DateTime.tryParse(json['seenAt'].toString())
+              : null),
+      replyToMessageId:
+          json['reply_to_message_id'] as String? ?? json['replyToMessageId'] as String?,
+      replyToSenderName:
+          json['reply_to_sender_name'] as String? ?? json['replyToSenderName'] as String?,
+      replyToBody: json['reply_to_body'] as String? ?? json['replyToBody'] as String?,
+      isEdited: json['is_edited'] as bool? ?? json['isEdited'] as bool? ?? false,
+      editedAt: json['edited_at'] != null
+          ? DateTime.tryParse(json['edited_at'].toString())
+          : (json['editedAt'] != null
+              ? DateTime.tryParse(json['editedAt'].toString())
+              : null),
+      isHelpful: json['is_helpful'] as bool? ?? json['isHelpful'] as bool? ?? false,
     );
   }
 
@@ -56,6 +90,14 @@ class ChatMessage {
       if (attachmentType != null) 'attachment_type': attachmentType,
       if (attachmentUrl != null) 'attachment_url': attachmentUrl,
       'created_at': createdAt.toIso8601String(),
+      'status': status,
+      if (seenAt != null) 'seen_at': seenAt!.toIso8601String(),
+      if (replyToMessageId != null) 'reply_to_message_id': replyToMessageId,
+      if (replyToSenderName != null) 'reply_to_sender_name': replyToSenderName,
+      if (replyToBody != null) 'reply_to_body': replyToBody,
+      'is_edited': isEdited,
+      if (editedAt != null) 'edited_at': editedAt!.toIso8601String(),
+      'is_helpful': isHelpful,
     };
   }
 
@@ -70,6 +112,14 @@ class ChatMessage {
     String? attachmentType,
     String? attachmentUrl,
     DateTime? createdAt,
+    String? status,
+    DateTime? seenAt,
+    String? replyToMessageId,
+    String? replyToSenderName,
+    String? replyToBody,
+    bool? isEdited,
+    DateTime? editedAt,
+    bool? isHelpful,
   }) {
     return ChatMessage(
       id: id ?? this.id,
@@ -82,6 +132,14 @@ class ChatMessage {
       attachmentType: attachmentType ?? this.attachmentType,
       attachmentUrl: attachmentUrl ?? this.attachmentUrl,
       createdAt: createdAt ?? this.createdAt,
+      status: status ?? this.status,
+      seenAt: seenAt ?? this.seenAt,
+      replyToMessageId: replyToMessageId ?? this.replyToMessageId,
+      replyToSenderName: replyToSenderName ?? this.replyToSenderName,
+      replyToBody: replyToBody ?? this.replyToBody,
+      isEdited: isEdited ?? this.isEdited,
+      editedAt: editedAt ?? this.editedAt,
+      isHelpful: isHelpful ?? this.isHelpful,
     );
   }
 }

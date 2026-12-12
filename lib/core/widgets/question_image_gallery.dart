@@ -15,8 +15,8 @@ class QuestionImageGallery extends StatelessWidget {
   const QuestionImageGallery({
     super.key,
     required this.imageUrls,
-    this.singleImageHeight = 180,
-    this.multiImageHeight = 140,
+    this.singleImageHeight = 280,
+    this.multiImageHeight = 180,
   });
 
   static Uint8List? decodeDataUri(String src) {
@@ -74,15 +74,23 @@ class QuestionImageGallery extends StatelessWidget {
     );
   }
 
-  void _openLightbox(BuildContext context, int initialIndex) {
+  static void openLightbox(
+    BuildContext context,
+    List<String> urls, {
+    int initialIndex = 0,
+  }) {
     showDialog<void>(
       context: context,
       barrierColor: Colors.black.withValues(alpha: 0.92),
       builder: (ctx) => _ZoomableImageLightbox(
-        imageUrls: imageUrls,
+        imageUrls: urls,
         initialIndex: initialIndex,
       ),
     );
+  }
+
+  void _openLightbox(BuildContext context, int initialIndex) {
+    openLightbox(context, imageUrls, initialIndex: initialIndex);
   }
 
   @override

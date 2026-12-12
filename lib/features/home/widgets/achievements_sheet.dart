@@ -22,6 +22,20 @@ class AchievementsSheet extends StatefulWidget {
 
 class _AchievementsSheetState extends State<AchievementsSheet> {
   String _selectedCategory = 'All';
+  bool _refreshed = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_refreshed) {
+      _refreshed = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          AqentraScope.of(context).refreshAchievements();
+        }
+      });
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -35,6 +49,7 @@ class _AchievementsSheetState extends State<AchievementsSheet> {
 
     final completedCount = appState.achievements.where((a) => a.isClaimed).length;
     final claimableCount = appState.achievements.where((a) => a.canClaim).length;
+    final equippedBadges = appState.currentUser?.equippedBadges ?? const [];
 
     final filteredAchievements = appState.achievements.where((ach) {
       if (_selectedCategory == 'Q&A') return ach.category == AchievementCategory.qna;
@@ -113,6 +128,42 @@ class _AchievementsSheetState extends State<AchievementsSheet> {
                   onPressed: () => Navigator.of(context).pop(),
                 ),
               ],
+            ),
+          ),
+
+          // Public Showcase Summary
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: cardColor,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: borderColor),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.workspace_premium_rounded,
+                    size: 16,
+                    color: AppColors.blurple,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Public Showcase (${equippedBadges.length}/${AppState.maxEquippedBadges}): '
+                      '${equippedBadges.isEmpty ? "Tap Equip on claimed badges to display them" : equippedBadges.map((id) => appState.achievements.where((a) => a.id == id).map((a) => "${a.icon} ${a.title}").firstOrNull ?? id).join(" · ")}',
+                      style: TextStyle(
+                        color: equippedBadges.isEmpty ? mutedText : primaryText,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
 
@@ -210,23 +261,62 @@ class _AchievementsSheetState extends State<AchievementsSheet> {
                           ),
                           const SizedBox(width: 8),
                           if (ach.isClaimed)
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                              decoration: BoxDecoration(
-                                color: AppColors.emerald.withValues(alpha: 0.15),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: const Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(Icons.check_rounded, color: AppColors.emerald, size: 12),
-                                  SizedBox(width: 4),
-                                  Text(
-                                    'Claimed',
-                                    style: TextStyle(color: AppColors.emerald, fontSize: 10, fontWeight: FontWeight.w700),
+                            Builder(
+                              builder: (ctx) {
+                                final isEquipped = equippedBadges.contains(ach.id);
+                                return InkWell(
+                                  key: Key('equip_achievement_${ach.id}'),
+                                  borderRadius: BorderRadius.circular(10),
+                                  onTap: () {
+                                    final ok = appState.toggleEquippedBadge(ach.id);
+                                    if (!ok && context.mounted) {
+                                      ScaffoldMessenger.of(context).showSnackBar(
+                                        const SnackBar(
+                                          content: Text(
+                                            'Max 3 badges can be showcased. Tap an equipped badge to remove it first.',
+                                          ),
+                                          behavior: SnackBarBehavior.floating,
+                                        ),
+                                      );
+                                    }
+                                  },
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                    decoration: BoxDecoration(
+                                      color: isEquipped
+                                          ? AppColors.blurple.withValues(alpha: 0.16)
+                                          : AppColors.emerald.withValues(alpha: 0.14),
+                                      borderRadius: BorderRadius.circular(10),
+                                      border: Border.all(
+                                        color: isEquipped
+                                            ? AppColors.blurple
+                                            : AppColors.emerald.withValues(alpha: 0.35),
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          isEquipped
+                                              ? Icons.push_pin_rounded
+                                              : Icons.add_circle_outline_rounded,
+                                          color: isEquipped ? AppColors.blurple : AppColors.emerald,
+                                          size: 13,
+                                        ),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          isEquipped ? 'Equipped' : 'Equip',
+                                          style: TextStyle(
+                                            color: isEquipped ? AppColors.blurple : AppColors.emerald,
+                                            fontSize: 10,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
                                   ),
-                                ],
-                              ),
+                                );
+                              },
                             )
                           else if (ach.canClaim)
                             ElevatedButton(
@@ -244,7 +334,7 @@ class _AchievementsSheetState extends State<AchievementsSheet> {
                                   ScaffoldMessenger.of(context).showSnackBar(
                                     SnackBar(
                                       content: Text(
-                                        'Unlocked ${ach.title}: +${ach.rewardXp} XP and +${ach.rewardCoins} coins added.',
+                                        'Unlocked ${ach.title}: +${ach.rewardXp} XP and +${ach.rewardCoins} pts added.',
                                         style: const TextStyle(fontWeight: FontWeight.w600),
                                       ),
                                       backgroundColor: AppColors.emerald,
@@ -258,11 +348,9 @@ class _AchievementsSheetState extends State<AchievementsSheet> {
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
                                   Text(
-                                    'Claim +${ach.rewardCoins}',
+                                    'Claim +${ach.rewardCoins} pts',
                                     style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 11),
                                   ),
-                                  const SizedBox(width: 4),
-                                  const Icon(Icons.toll_rounded, size: 13),
                                 ],
                               ),
                             )
@@ -299,7 +387,7 @@ class _AchievementsSheetState extends State<AchievementsSheet> {
                           ),
                           const SizedBox(width: 12),
                           Text(
-                            '+${ach.rewardXp} XP · +${ach.rewardCoins} coins',
+                            '+${ach.rewardXp} XP · +${ach.rewardCoins} pts',
                             style: TextStyle(
                               color: ach.canClaim ? AppColors.amberDark : mutedText,
                               fontSize: 10,

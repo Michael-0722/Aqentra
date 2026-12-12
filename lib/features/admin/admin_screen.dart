@@ -65,8 +65,9 @@ class _AdminScreenState extends State<AdminScreen> {
     final primaryText = isDark ? AppColors.darkText : AppColors.obsidian;
     final mutedText = isDark ? AppColors.darkTextMuted : AppColors.slate;
 
-    // Strict 403 access control check
-    final bool isAuthorized = user != null && (user.isAdmin || user.role == 'admin');
+    // Strict 403 access control check (Platform Admins + Campus Moderators)
+    final bool isAuthorized = user != null && (user.canModerate || user.role == 'admin' || user.role == 'moderator');
+    final bool isModOnly = user != null && user.isModerator && !user.isAdmin;
 
     if (!isAuthorized) {
       return _buildForbiddenScreen(
@@ -195,6 +196,8 @@ class _AdminScreenState extends State<AdminScreen> {
               isRetrying: appState.isSyncing,
               onRetry: () => appState.retryConnection(),
             )
+          : isModOnly
+          ? _buildFlagsTab(appState, isDark, cardBg, borderColor, primaryText, mutedText)
           : IndexedStack(
         index: _navIndex,
         children: [
@@ -216,7 +219,9 @@ class _AdminScreenState extends State<AdminScreen> {
           _buildFinanceTab(appState, isDark, canvasColor, cardBg, borderColor, primaryText, mutedText),
         ],
       ),
-      bottomNavigationBar: _buildAdminBottomNav(
+      bottomNavigationBar: isModOnly
+          ? null
+          : _buildAdminBottomNav(
         isDark: isDark,
         cardBg: cardBg,
         borderColor: borderColor,
@@ -1241,22 +1246,37 @@ class _AdminScreenState extends State<AdminScreen> {
                     children: [
                       Expanded(
                         child: AqentraButton(
-                          label: 'Dismiss',
+                          label: 'Clear Flag',
                           variant: ButtonVariant.secondary,
                           isTactile: false,
                           onPressed: () {
                             appState.dismissReport(report.id);
                             Navigator.of(ctx).pop();
                             ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('Report dismissed.')),
+                              const SnackBar(content: Text('Flag cleared & report dismissed.')),
                             );
                           },
                         ),
                       ),
-                      const SizedBox(width: 10),
+                      const SizedBox(width: 8),
                       Expanded(
                         child: AqentraButton(
-                          label: 'Remove Content',
+                          label: 'Warn',
+                          variant: ButtonVariant.secondary,
+                          isTactile: false,
+                          onPressed: () {
+                            appState.warnReportedAuthor(report.id);
+                            Navigator.of(ctx).pop();
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text('Warning sent to author.')),
+                            );
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: AqentraButton(
+                          label: 'Remove',
                           variant: ButtonVariant.danger,
                           isTactile: true,
                           onPressed: () {
@@ -1580,9 +1600,38 @@ class _AdminScreenState extends State<AdminScreen> {
                       ),
                     ),
                     StatusPill(
-                      label: u.isAdmin ? 'Admin' : (u.isTutor ? 'Tutor' : 'Student'),
-                      color: u.isAdmin ? AppColors.coral : (u.isTutor ? AppColors.emerald : AppColors.blurple),
+                      label: u.isAdmin
+                          ? 'Admin'
+                          : (u.isModerator ? 'Moderator' : (u.isTutor ? 'Tutor' : 'Student')),
+                      color: u.isAdmin
+                          ? AppColors.coral
+                          : (u.isModerator
+                              ? AppColors.amberDark
+                              : (u.isTutor ? AppColors.emerald : AppColors.blurple)),
                     ),
+                    if (!u.isAdmin) ...[
+                      const SizedBox(width: 8),
+                      OutlinedButton(
+                        key: Key('toggle_mod_btn_${u.id}'),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          side: BorderSide(
+                            color: u.isModerator ? AppColors.amberDark : borderColor,
+                          ),
+                        ),
+                        onPressed: () => appState.toggleModeratorRole(u.id),
+                        child: Text(
+                          u.isModerator ? 'Remove Mod' : 'Make Mod',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            color: u.isModerator ? AppColors.amberDark : primaryText,
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               );
@@ -1784,6 +1833,22 @@ class _AdminScreenState extends State<AdminScreen> {
                       ),
                     ],
                   ),
+                  if (tx.payoutQrUrl != null && tx.payoutQrUrl!.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      'Payout QR Code (Tap to zoom & scan)',
+                      style: AppTypography.bodySmall.copyWith(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: mutedText,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    QuestionImageGallery(
+                      imageUrls: [tx.payoutQrUrl!],
+                      singleImageHeight: 150,
+                    ),
+                  ],
                   if (anomaly != null) ...[
                     const SizedBox(height: 8),
                     Container(

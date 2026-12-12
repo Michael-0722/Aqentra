@@ -63,6 +63,7 @@ create table if not exists public.profiles (
   is_tutor boolean default false,
   is_verified boolean default false,
   is_admin boolean default false,
+  is_moderator boolean default false,
   is_tutor_pending boolean default false,
   is_online boolean default false,
   xp integer default 0 check (xp >= 0),
@@ -76,10 +77,19 @@ create table if not exists public.profiles (
   pending_escrow numeric(12,2) default 0.00 check (pending_escrow >= 0),
   campus_points integer default 0 check (campus_points >= 0),
   equipped_cosmetic text,
+  equipped_badges text[] default '{}',
+  inventory text[] default '{}',
+  claimed_achievements text[] default '{}',
   available_window text default '2:00 PM - 6:00 PM',
   created_at timestamptz default now(),
   updated_at timestamptz default now()
 );
+
+alter table public.profiles add column if not exists withdrawable_balance numeric(12,2) default 0.00;
+alter table public.profiles add column if not exists equipped_badges text[] default '{}';
+alter table public.profiles add column if not exists inventory text[] default '{}';
+alter table public.profiles add column if not exists claimed_achievements text[] default '{}';
+alter table public.profiles add column if not exists is_moderator boolean default false;
 
 create index if not exists idx_profiles_is_tutor on public.profiles(is_tutor);
 create index if not exists idx_profiles_is_verified on public.profiles(is_verified);
@@ -185,6 +195,8 @@ create table if not exists public.questions (
   title text not null,
   body text not null,
   is_anonymous boolean default false,
+  is_flagged boolean default false,
+  flag_count integer default 0,
   view_count integer default 0 check (view_count >= 0),
   like_count integer default 0 check (like_count >= 0),
   answer_count integer default 0 check (answer_count >= 0),
@@ -248,7 +260,7 @@ create table if not exists public.tutoring_sessions (
   subject_id uuid not null references public.subjects(id) on delete restrict,
   description text default '',
   scheduled_at timestamptz not null,
-  duration_minutes integer not null default 45 check (duration_minutes > 0),
+  duration_minutes integer not null default 60 check (duration_minutes > 0),
   status text not null default 'pending' check (status in ('pending', 'accepted', 'declined', 'completed', 'cancelled')),
   hourly_rate numeric(10,2) not null default 0.00 check (hourly_rate >= 0),
   fee_percent numeric(5,2) not null default 15.00 check (fee_percent >= 0 and fee_percent <= 50),
@@ -307,8 +319,33 @@ create table if not exists public.chat_messages (
   is_code_snippet boolean default false,
   code_snippet text,
   language text default 'dart',
+  status text not null default 'delivered' check (status in ('sent', 'delivered', 'seen')),
+  seen_at timestamptz,
+  message_type text not null default 'text',
+  attachment_title text,
+  attachment_type text,
+  attachment_url text,
+  reply_to_message_id uuid,
+  reply_to_sender_name text,
+  reply_to_body text,
+  is_edited boolean not null default false,
+  edited_at timestamptz,
+  is_helpful boolean not null default false,
   created_at timestamptz default now()
 );
+
+alter table public.chat_messages add column if not exists status text not null default 'delivered';
+alter table public.chat_messages add column if not exists seen_at timestamptz;
+alter table public.chat_messages add column if not exists message_type text not null default 'text';
+alter table public.chat_messages add column if not exists attachment_title text;
+alter table public.chat_messages add column if not exists attachment_type text;
+alter table public.chat_messages add column if not exists attachment_url text;
+alter table public.chat_messages add column if not exists reply_to_message_id uuid;
+alter table public.chat_messages add column if not exists reply_to_sender_name text;
+alter table public.chat_messages add column if not exists reply_to_body text;
+alter table public.chat_messages add column if not exists is_edited boolean not null default false;
+alter table public.chat_messages add column if not exists edited_at timestamptz;
+alter table public.chat_messages add column if not exists is_helpful boolean not null default false;
 
 create index if not exists idx_chat_messages_session_id on public.chat_messages(session_id, created_at asc);
 
@@ -398,9 +435,14 @@ create table if not exists public.wallet_transactions (
   type text not null check (type in ('topup', 'escrow_hold', 'tutor_payout', 'platform_fee', 'refund', 'withdrawal', 'shop_purchase')),
   amount numeric(12,2) not null check (amount >= 0),
   description text not null default '',
+  payout_qr_url text,
   status text not null default 'completed' check (status in ('completed', 'pending', 'rejected')),
   created_at timestamptz default now()
 );
+
+alter table public.questions add column if not exists is_flagged boolean default false;
+alter table public.questions add column if not exists flag_count integer default 0;
+alter table public.wallet_transactions add column if not exists payout_qr_url text;
 
 create index if not exists idx_wallet_transactions_user_id on public.wallet_transactions(user_id, created_at desc);
 create index if not exists idx_wallet_transactions_session_id on public.wallet_transactions(session_id);
@@ -645,6 +687,19 @@ as $$
   );
 $$;
 
+create or replace function public.is_moderator_or_admin(check_user_id uuid default auth.uid())
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (
+    select 1 from public.profiles
+    where id = check_user_id and (is_admin = true or is_moderator = true)
+  );
+$$;
+
 create or replace function public.protect_sensitive_profile_fields()
 returns trigger
 language plpgsql
@@ -663,6 +718,7 @@ begin
      or new.pending_escrow is distinct from old.pending_escrow
      or new.campus_points is distinct from old.campus_points
      or new.is_admin is distinct from old.is_admin
+     or new.is_moderator is distinct from old.is_moderator
      or new.is_verified is distinct from old.is_verified
      or new.is_tutor is distinct from old.is_tutor then
     raise exception 'Direct modification of privileged or wallet fields is forbidden.';
@@ -683,7 +739,8 @@ create or replace function public.book_tutoring_session(
   p_subject text,
   p_description text default '',
   p_scheduled_at timestamptz default now(),
-  p_duration_minutes integer default 45
+  p_duration_minutes integer default 60,
+  p_payment_method text default 'Wallet'
 )
 returns public.tutoring_sessions
 language plpgsql
@@ -699,7 +756,7 @@ declare
   v_total numeric(12,2);
   v_payment_status text;
   v_session public.tutoring_sessions;
-  v_duration integer := greatest(1, coalesce(p_duration_minutes, 45));
+  v_duration integer := greatest(1, coalesce(p_duration_minutes, 60));
 begin
   if v_student_id is null then
     raise exception 'Authentication required';
@@ -724,6 +781,17 @@ begin
     raise exception 'Student or tutor profile not found';
   end if;
 
+  if exists (
+    select 1
+    from public.tutoring_sessions s
+    where s.tutor_id = p_tutor_id
+      and s.status = 'accepted'
+      and p_scheduled_at < (s.scheduled_at + make_interval(mins => s.duration_minutes))
+      and (p_scheduled_at + make_interval(mins => v_duration)) > s.scheduled_at
+  ) then
+    raise exception 'That time overlaps an already accepted session';
+  end if;
+
   select coalesce(platform_fee_percent, 15.00)
     into v_fee_percent
     from public.platform_settings
@@ -733,17 +801,22 @@ begin
   v_total := round((coalesce(v_tutor.hourly_rate, 0.00) * (v_duration::numeric / 60.0))::numeric, 2);
 
   if v_total > 0 then
-    if coalesce(v_student.wallet_balance, 0.00) < v_total then
-      raise exception 'Insufficient wallet balance';
-    end if;
-
     v_payment_status := 'held_in_escrow';
-
-    update public.profiles
-      set wallet_balance = round((wallet_balance - v_total)::numeric, 2),
-          pending_escrow = round((pending_escrow + v_total)::numeric, 2),
-          updated_at = now()
-      where id = v_student_id;
+    if coalesce(p_payment_method, 'Wallet') = 'Wallet' then
+      if coalesce(v_student.wallet_balance, 0.00) < v_total then
+        raise exception 'Insufficient wallet balance';
+      end if;
+      update public.profiles
+        set wallet_balance = round((wallet_balance - v_total)::numeric, 2),
+            pending_escrow = round((pending_escrow + v_total)::numeric, 2),
+            updated_at = now()
+        where id = v_student_id;
+    else
+      update public.profiles
+        set pending_escrow = round((pending_escrow + v_total)::numeric, 2),
+            updated_at = now()
+        where id = v_student_id;
+    end if;
   else
     v_payment_status := 'free';
   end if;
@@ -773,6 +846,127 @@ begin
 end;
 $$;
 
+create or replace function public.purchase_shop_item(
+  p_user_id uuid,
+  p_item_id text,
+  p_cost integer,
+  p_use_coins boolean default false,
+  p_is_cosmetic boolean default false,
+  p_item_name text default null
+)
+returns public.profiles
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_profile public.profiles;
+  v_cost integer := greatest(coalesce(p_cost, 0), 0);
+begin
+  if auth.uid() is null or auth.uid() <> p_user_id then
+    raise exception 'Unauthorized shop purchase.';
+  end if;
+
+  select * into v_profile from public.profiles where id = p_user_id for update;
+  if not found then
+    raise exception 'Profile not found.';
+  end if;
+
+  perform set_config('aqentra.trusted_rpc', 'true', true);
+
+  if coalesce(p_use_coins, false) then
+    if coalesce(v_profile.wallet_balance, 0) < v_cost then
+      raise exception 'Insufficient Study Coins.';
+    end if;
+
+    update public.profiles
+      set wallet_balance = round((coalesce(wallet_balance, 0) - v_cost)::numeric, 2),
+          inventory = array_append(coalesce(inventory, '{}'), p_item_id),
+          equipped_cosmetic = case when coalesce(p_is_cosmetic, false) then p_item_id else equipped_cosmetic end,
+          updated_at = now()
+      where id = p_user_id
+      returning * into v_profile;
+
+    insert into public.wallet_transactions (user_id, type, amount, description, status)
+    values (
+      p_user_id,
+      'shop_purchase',
+      v_cost,
+      format('Purchased %s in Campus Shop', coalesce(p_item_name, p_item_id)),
+      'completed'
+    );
+  else
+    if coalesce(v_profile.campus_points, 0) < v_cost then
+      raise exception 'Insufficient Campus Points.';
+    end if;
+
+    update public.profiles
+      set campus_points = coalesce(campus_points, 0) - v_cost,
+          inventory = array_append(coalesce(inventory, '{}'), p_item_id),
+          equipped_cosmetic = case when coalesce(p_is_cosmetic, false) then p_item_id else equipped_cosmetic end,
+          updated_at = now()
+      where id = p_user_id
+      returning * into v_profile;
+  end if;
+
+  return v_profile;
+end;
+$$;
+
+create or replace function public.mark_attachment_helpful(
+  p_message_id uuid
+)
+returns public.chat_messages
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_msg public.chat_messages;
+  v_caller uuid := auth.uid();
+begin
+  if v_caller is null then
+    raise exception 'Authentication required.';
+  end if;
+
+  select * into v_msg from public.chat_messages where id = p_message_id for update;
+  if not found then
+    raise exception 'Message not found.';
+  end if;
+
+  if v_msg.sender_id = v_caller then
+    raise exception 'You cannot mark your own attachment as helpful.';
+  end if;
+
+  if not exists (
+    select 1 from public.tutoring_sessions s
+    where s.id = v_msg.session_id
+      and (s.tutor_id = v_caller or s.student_id = v_caller)
+  ) then
+    raise exception 'Only session participants can reward attachments.';
+  end if;
+
+  if coalesce(v_msg.is_helpful, false) then
+    return v_msg;
+  end if;
+
+  perform set_config('aqentra.trusted_rpc', 'true', true);
+
+  update public.chat_messages
+    set is_helpful = true
+    where id = p_message_id
+    returning * into v_msg;
+
+  update public.profiles
+    set xp = coalesce(xp, 0) + 20,
+        campus_points = coalesce(campus_points, 0) + 5,
+        updated_at = now()
+    where id = v_msg.sender_id;
+
+  return v_msg;
+end;
+$$;
+
 create or replace function public.complete_tutoring_session(p_session_id uuid)
 returns public.tutoring_sessions
 language plpgsql
@@ -795,8 +989,8 @@ begin
   if v_session.id is null then
     raise exception 'Session not found';
   end if;
-  if v_caller <> v_session.tutor_id and v_caller <> v_session.student_id and not public.is_platform_admin(v_caller) then
-    raise exception 'Unauthorized';
+  if v_caller <> v_session.student_id and not public.is_platform_admin(v_caller) then
+    raise exception 'Only the student or platform admin can complete the session';
   end if;
   if v_session.status not in ('pending', 'accepted') then
     raise exception 'Session cannot be completed from status %', v_session.status;
@@ -856,6 +1050,127 @@ begin
   end if;
 
   return v_session;
+end;
+$$;
+
+create or replace function public.purchase_shop_item(
+  p_user_id uuid,
+  p_item_id text,
+  p_cost integer,
+  p_use_coins boolean default false,
+  p_is_cosmetic boolean default false,
+  p_item_name text default null
+)
+returns public.profiles
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_profile public.profiles;
+  v_cost integer := greatest(coalesce(p_cost, 0), 0);
+begin
+  if auth.uid() is null or auth.uid() <> p_user_id then
+    raise exception 'Unauthorized shop purchase.';
+  end if;
+
+  select * into v_profile from public.profiles where id = p_user_id for update;
+  if not found then
+    raise exception 'Profile not found.';
+  end if;
+
+  perform set_config('aqentra.trusted_rpc', 'true', true);
+
+  if coalesce(p_use_coins, false) then
+    if coalesce(v_profile.wallet_balance, 0) < v_cost then
+      raise exception 'Insufficient Study Coins.';
+    end if;
+
+    update public.profiles
+      set wallet_balance = round((coalesce(wallet_balance, 0) - v_cost)::numeric, 2),
+          inventory = array_append(coalesce(inventory, '{}'), p_item_id),
+          equipped_cosmetic = case when coalesce(p_is_cosmetic, false) then p_item_id else equipped_cosmetic end,
+          updated_at = now()
+      where id = p_user_id
+      returning * into v_profile;
+
+    insert into public.wallet_transactions (user_id, type, amount, description, status)
+    values (
+      p_user_id,
+      'shop_purchase',
+      v_cost,
+      format('Purchased %s in Campus Shop', coalesce(p_item_name, p_item_id)),
+      'completed'
+    );
+  else
+    if coalesce(v_profile.campus_points, 0) < v_cost then
+      raise exception 'Insufficient Campus Points.';
+    end if;
+
+    update public.profiles
+      set campus_points = coalesce(campus_points, 0) - v_cost,
+          inventory = array_append(coalesce(inventory, '{}'), p_item_id),
+          equipped_cosmetic = case when coalesce(p_is_cosmetic, false) then p_item_id else equipped_cosmetic end,
+          updated_at = now()
+      where id = p_user_id
+      returning * into v_profile;
+  end if;
+
+  return v_profile;
+end;
+$$;
+
+create or replace function public.mark_attachment_helpful(
+  p_message_id uuid
+)
+returns public.chat_messages
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_msg public.chat_messages;
+  v_caller uuid := auth.uid();
+begin
+  if v_caller is null then
+    raise exception 'Authentication required.';
+  end if;
+
+  select * into v_msg from public.chat_messages where id = p_message_id for update;
+  if not found then
+    raise exception 'Message not found.';
+  end if;
+
+  if v_msg.sender_id = v_caller then
+    raise exception 'You cannot mark your own attachment as helpful.';
+  end if;
+
+  if not exists (
+    select 1 from public.tutoring_sessions s
+    where s.id = v_msg.session_id
+      and (s.tutor_id = v_caller or s.student_id = v_caller)
+  ) then
+    raise exception 'Only session participants can reward attachments.';
+  end if;
+
+  if coalesce(v_msg.is_helpful, false) then
+    return v_msg;
+  end if;
+
+  perform set_config('aqentra.trusted_rpc', 'true', true);
+
+  update public.chat_messages
+    set is_helpful = true
+    where id = p_message_id
+    returning * into v_msg;
+
+  update public.profiles
+    set xp = coalesce(xp, 0) + 20,
+        campus_points = coalesce(campus_points, 0) + 5,
+        updated_at = now()
+    where id = v_msg.sender_id;
+
+  return v_msg;
 end;
 $$;
 
@@ -929,6 +1244,501 @@ begin
 end;
 $$;
 
+create or replace function public.purchase_shop_item(
+  p_user_id uuid,
+  p_item_id text,
+  p_cost integer,
+  p_use_coins boolean default false,
+  p_is_cosmetic boolean default false,
+  p_item_name text default null
+)
+returns public.profiles
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_profile public.profiles;
+  v_cost integer := greatest(coalesce(p_cost, 0), 0);
+begin
+  if auth.uid() is null or auth.uid() <> p_user_id then
+    raise exception 'Unauthorized shop purchase.';
+  end if;
+
+  select * into v_profile from public.profiles where id = p_user_id for update;
+  if not found then
+    raise exception 'Profile not found.';
+  end if;
+
+  perform set_config('aqentra.trusted_rpc', 'true', true);
+
+  if coalesce(p_use_coins, false) then
+    if coalesce(v_profile.wallet_balance, 0) < v_cost then
+      raise exception 'Insufficient Study Coins.';
+    end if;
+
+    update public.profiles
+      set wallet_balance = round((coalesce(wallet_balance, 0) - v_cost)::numeric, 2),
+          inventory = array_append(coalesce(inventory, '{}'), p_item_id),
+          equipped_cosmetic = case when coalesce(p_is_cosmetic, false) then p_item_id else equipped_cosmetic end,
+          updated_at = now()
+      where id = p_user_id
+      returning * into v_profile;
+
+    insert into public.wallet_transactions (user_id, type, amount, description, status)
+    values (
+      p_user_id,
+      'shop_purchase',
+      v_cost,
+      format('Purchased %s in Campus Shop', coalesce(p_item_name, p_item_id)),
+      'completed'
+    );
+  else
+    if coalesce(v_profile.campus_points, 0) < v_cost then
+      raise exception 'Insufficient Campus Points.';
+    end if;
+
+    update public.profiles
+      set campus_points = coalesce(campus_points, 0) - v_cost,
+          inventory = array_append(coalesce(inventory, '{}'), p_item_id),
+          equipped_cosmetic = case when coalesce(p_is_cosmetic, false) then p_item_id else equipped_cosmetic end,
+          updated_at = now()
+      where id = p_user_id
+      returning * into v_profile;
+  end if;
+
+  return v_profile;
+end;
+$$;
+
+create or replace function public.mark_attachment_helpful(
+  p_message_id uuid
+)
+returns public.chat_messages
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_msg public.chat_messages;
+  v_caller uuid := auth.uid();
+begin
+  if v_caller is null then
+    raise exception 'Authentication required.';
+  end if;
+
+  select * into v_msg from public.chat_messages where id = p_message_id for update;
+  if not found then
+    raise exception 'Message not found.';
+  end if;
+
+  if v_msg.sender_id = v_caller then
+    raise exception 'You cannot mark your own attachment as helpful.';
+  end if;
+
+  if not exists (
+    select 1 from public.tutoring_sessions s
+    where s.id = v_msg.session_id
+      and (s.tutor_id = v_caller or s.student_id = v_caller)
+  ) then
+    raise exception 'Only session participants can reward attachments.';
+  end if;
+
+  if coalesce(v_msg.is_helpful, false) then
+    return v_msg;
+  end if;
+
+  perform set_config('aqentra.trusted_rpc', 'true', true);
+
+  update public.chat_messages
+    set is_helpful = true
+    where id = p_message_id
+    returning * into v_msg;
+
+  update public.profiles
+    set xp = coalesce(xp, 0) + 20,
+        campus_points = coalesce(campus_points, 0) + 5,
+        updated_at = now()
+    where id = v_msg.sender_id;
+
+  return v_msg;
+end;
+$$;
+
+create or replace function public.get_tutor_busy_slots(
+  p_tutor_id uuid,
+  p_from timestamptz default now(),
+  p_to timestamptz default (now() + interval '30 days')
+)
+returns table (
+  scheduled_at timestamptz,
+  duration_minutes integer
+)
+language sql
+security definer
+set search_path = public
+as $$
+  select s.scheduled_at, s.duration_minutes
+  from public.tutoring_sessions s
+  where s.tutor_id = p_tutor_id
+    and s.status = 'accepted'
+    and s.scheduled_at >= coalesce(p_from, now() - interval '1 day')
+    and s.scheduled_at <= coalesce(p_to, now() + interval '30 days')
+  order by s.scheduled_at asc;
+$$;
+
+create or replace function public.accept_tutoring_session(p_session_id uuid)
+returns public.tutoring_sessions
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_caller uuid := auth.uid();
+  v_session public.tutoring_sessions;
+  v_dur integer;
+begin
+  if v_caller is null then
+    raise exception 'Authentication required';
+  end if;
+
+  select * into v_session from public.tutoring_sessions where id = p_session_id for update;
+  if v_session.id is null then
+    raise exception 'Session not found';
+  end if;
+  if v_caller <> v_session.tutor_id and not public.is_platform_admin(v_caller) then
+    raise exception 'Only the assigned tutor can accept this request';
+  end if;
+  if v_session.status <> 'pending' then
+    raise exception 'Session is no longer pending';
+  end if;
+
+  v_dur := greatest(1, coalesce(v_session.duration_minutes, 60));
+  if (v_session.scheduled_at + make_interval(mins => v_dur)) < now() then
+    raise exception 'This requested slot has already passed';
+  end if;
+
+  if exists (
+    select 1
+    from public.tutoring_sessions s
+    where s.tutor_id = v_session.tutor_id
+      and s.id <> v_session.id
+      and s.status = 'accepted'
+      and v_session.scheduled_at < (s.scheduled_at + make_interval(mins => s.duration_minutes))
+      and (v_session.scheduled_at + make_interval(mins => v_dur)) > s.scheduled_at
+  ) then
+    raise exception 'Time conflict with an already accepted session';
+  end if;
+
+  update public.tutoring_sessions
+    set status = 'accepted'
+    where id = p_session_id
+    returning * into v_session;
+
+  return v_session;
+end;
+$$;
+
+create or replace function public.purchase_shop_item(
+  p_user_id uuid,
+  p_item_id text,
+  p_cost integer,
+  p_use_coins boolean default false,
+  p_is_cosmetic boolean default false,
+  p_item_name text default null
+)
+returns public.profiles
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_profile public.profiles;
+  v_cost integer := greatest(coalesce(p_cost, 0), 0);
+begin
+  if auth.uid() is null or auth.uid() <> p_user_id then
+    raise exception 'Unauthorized shop purchase.';
+  end if;
+
+  select * into v_profile from public.profiles where id = p_user_id for update;
+  if not found then
+    raise exception 'Profile not found.';
+  end if;
+
+  perform set_config('aqentra.trusted_rpc', 'true', true);
+
+  if coalesce(p_use_coins, false) then
+    if coalesce(v_profile.wallet_balance, 0) < v_cost then
+      raise exception 'Insufficient Study Coins.';
+    end if;
+
+    update public.profiles
+      set wallet_balance = round((coalesce(wallet_balance, 0) - v_cost)::numeric, 2),
+          inventory = array_append(coalesce(inventory, '{}'), p_item_id),
+          equipped_cosmetic = case when coalesce(p_is_cosmetic, false) then p_item_id else equipped_cosmetic end,
+          updated_at = now()
+      where id = p_user_id
+      returning * into v_profile;
+
+    insert into public.wallet_transactions (user_id, type, amount, description, status)
+    values (
+      p_user_id,
+      'shop_purchase',
+      v_cost,
+      format('Purchased %s in Campus Shop', coalesce(p_item_name, p_item_id)),
+      'completed'
+    );
+  else
+    if coalesce(v_profile.campus_points, 0) < v_cost then
+      raise exception 'Insufficient Campus Points.';
+    end if;
+
+    update public.profiles
+      set campus_points = coalesce(campus_points, 0) - v_cost,
+          inventory = array_append(coalesce(inventory, '{}'), p_item_id),
+          equipped_cosmetic = case when coalesce(p_is_cosmetic, false) then p_item_id else equipped_cosmetic end,
+          updated_at = now()
+      where id = p_user_id
+      returning * into v_profile;
+  end if;
+
+  return v_profile;
+end;
+$$;
+
+create or replace function public.mark_attachment_helpful(
+  p_message_id uuid
+)
+returns public.chat_messages
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_msg public.chat_messages;
+  v_caller uuid := auth.uid();
+begin
+  if v_caller is null then
+    raise exception 'Authentication required.';
+  end if;
+
+  select * into v_msg from public.chat_messages where id = p_message_id for update;
+  if not found then
+    raise exception 'Message not found.';
+  end if;
+
+  if v_msg.sender_id = v_caller then
+    raise exception 'You cannot mark your own attachment as helpful.';
+  end if;
+
+  if not exists (
+    select 1 from public.tutoring_sessions s
+    where s.id = v_msg.session_id
+      and (s.tutor_id = v_caller or s.student_id = v_caller)
+  ) then
+    raise exception 'Only session participants can reward attachments.';
+  end if;
+
+  if coalesce(v_msg.is_helpful, false) then
+    return v_msg;
+  end if;
+
+  perform set_config('aqentra.trusted_rpc', 'true', true);
+
+  update public.chat_messages
+    set is_helpful = true
+    where id = p_message_id
+    returning * into v_msg;
+
+  update public.profiles
+    set xp = coalesce(xp, 0) + 20,
+        campus_points = coalesce(campus_points, 0) + 5,
+        updated_at = now()
+    where id = v_msg.sender_id;
+
+  return v_msg;
+end;
+$$;
+
+create or replace function public.reschedule_tutoring_session(
+  p_session_id uuid,
+  p_new_scheduled_at timestamptz
+)
+returns public.tutoring_sessions
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_caller uuid := auth.uid();
+  v_session public.tutoring_sessions;
+  v_dur integer;
+begin
+  if v_caller is null then
+    raise exception 'Authentication required';
+  end if;
+
+  select * into v_session from public.tutoring_sessions where id = p_session_id for update;
+  if v_session.id is null then
+    raise exception 'Session not found';
+  end if;
+  if v_caller <> v_session.tutor_id and v_caller <> v_session.student_id and not public.is_platform_admin(v_caller) then
+    raise exception 'Unauthorized';
+  end if;
+  if v_session.status not in ('pending', 'accepted') then
+    raise exception 'Only pending or accepted sessions can be rescheduled';
+  end if;
+
+  v_dur := greatest(1, coalesce(v_session.duration_minutes, 60));
+  if exists (
+    select 1
+    from public.tutoring_sessions s
+    where s.tutor_id = v_session.tutor_id
+      and s.id <> v_session.id
+      and s.status = 'accepted'
+      and p_new_scheduled_at < (s.scheduled_at + make_interval(mins => s.duration_minutes))
+      and (p_new_scheduled_at + make_interval(mins => v_dur)) > s.scheduled_at
+  ) then
+    raise exception 'Time overlaps an already accepted session';
+  end if;
+
+  update public.tutoring_sessions
+    set scheduled_at = p_new_scheduled_at
+    where id = p_session_id
+    returning * into v_session;
+
+  insert into public.chat_messages (session_id, sender_id, text)
+  values (
+    p_session_id,
+    v_caller,
+    format('Schedule updated to %s', to_char(p_new_scheduled_at at time zone 'UTC', 'Dy, Mon DD · HH12:MI AM'))
+  );
+
+  return v_session;
+end;
+$$;
+
+create or replace function public.purchase_shop_item(
+  p_user_id uuid,
+  p_item_id text,
+  p_cost integer,
+  p_use_coins boolean default false,
+  p_is_cosmetic boolean default false,
+  p_item_name text default null
+)
+returns public.profiles
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_profile public.profiles;
+  v_cost integer := greatest(coalesce(p_cost, 0), 0);
+begin
+  if auth.uid() is null or auth.uid() <> p_user_id then
+    raise exception 'Unauthorized shop purchase.';
+  end if;
+
+  select * into v_profile from public.profiles where id = p_user_id for update;
+  if not found then
+    raise exception 'Profile not found.';
+  end if;
+
+  perform set_config('aqentra.trusted_rpc', 'true', true);
+
+  if coalesce(p_use_coins, false) then
+    if coalesce(v_profile.wallet_balance, 0) < v_cost then
+      raise exception 'Insufficient Study Coins.';
+    end if;
+
+    update public.profiles
+      set wallet_balance = round((coalesce(wallet_balance, 0) - v_cost)::numeric, 2),
+          inventory = array_append(coalesce(inventory, '{}'), p_item_id),
+          equipped_cosmetic = case when coalesce(p_is_cosmetic, false) then p_item_id else equipped_cosmetic end,
+          updated_at = now()
+      where id = p_user_id
+      returning * into v_profile;
+
+    insert into public.wallet_transactions (user_id, type, amount, description, status)
+    values (
+      p_user_id,
+      'shop_purchase',
+      v_cost,
+      format('Purchased %s in Campus Shop', coalesce(p_item_name, p_item_id)),
+      'completed'
+    );
+  else
+    if coalesce(v_profile.campus_points, 0) < v_cost then
+      raise exception 'Insufficient Campus Points.';
+    end if;
+
+    update public.profiles
+      set campus_points = coalesce(campus_points, 0) - v_cost,
+          inventory = array_append(coalesce(inventory, '{}'), p_item_id),
+          equipped_cosmetic = case when coalesce(p_is_cosmetic, false) then p_item_id else equipped_cosmetic end,
+          updated_at = now()
+      where id = p_user_id
+      returning * into v_profile;
+  end if;
+
+  return v_profile;
+end;
+$$;
+
+create or replace function public.mark_attachment_helpful(
+  p_message_id uuid
+)
+returns public.chat_messages
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_msg public.chat_messages;
+  v_caller uuid := auth.uid();
+begin
+  if v_caller is null then
+    raise exception 'Authentication required.';
+  end if;
+
+  select * into v_msg from public.chat_messages where id = p_message_id for update;
+  if not found then
+    raise exception 'Message not found.';
+  end if;
+
+  if v_msg.sender_id = v_caller then
+    raise exception 'You cannot mark your own attachment as helpful.';
+  end if;
+
+  if not exists (
+    select 1 from public.tutoring_sessions s
+    where s.id = v_msg.session_id
+      and (s.tutor_id = v_caller or s.student_id = v_caller)
+  ) then
+    raise exception 'Only session participants can reward attachments.';
+  end if;
+
+  if coalesce(v_msg.is_helpful, false) then
+    return v_msg;
+  end if;
+
+  perform set_config('aqentra.trusted_rpc', 'true', true);
+
+  update public.chat_messages
+    set is_helpful = true
+    where id = p_message_id
+    returning * into v_msg;
+
+  update public.profiles
+    set xp = coalesce(xp, 0) + 20,
+        campus_points = coalesce(campus_points, 0) + 5,
+        updated_at = now()
+    where id = v_msg.sender_id;
+
+  return v_msg;
+end;
+$$;
+
 create or replace function public.topup_wallet(
   p_amount numeric,
   p_method text default 'GCash'
@@ -967,7 +1777,8 @@ $$;
 
 create or replace function public.request_tutor_withdrawal(
   p_amount numeric,
-  p_account text default 'GCash'
+  p_account text default 'GCash',
+  p_qr_url text default null
 )
 returns public.wallet_transactions
 language plpgsql
@@ -1012,8 +1823,8 @@ begin
         updated_at = now()
     where id = v_user_id;
 
-  insert into public.wallet_transactions (user_id, type, amount, description, status)
-  values (v_user_id, 'withdrawal', v_amount, format('Withdrawal request to %s', coalesce(p_account, 'GCash')), 'pending')
+  insert into public.wallet_transactions (user_id, type, amount, description, payout_qr_url, status)
+  values (v_user_id, 'withdrawal', v_amount, format('Withdrawal request to %s', coalesce(p_account, 'GCash')), p_qr_url, 'pending')
   returning * into v_tx;
 
   return v_tx;
@@ -1106,6 +1917,83 @@ begin
     updated_at = excluded.updated_at;
 
   return v_clamped;
+end;
+$$;
+
+create or replace function public.award_user_progress(
+  p_xp integer default 0,
+  p_campus_points integer default 0,
+  p_claimed_achievement_id text default null
+)
+returns public.profiles
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_user_id uuid := auth.uid();
+  v_profile public.profiles;
+  v_xp integer := greatest(coalesce(p_xp, 0), 0);
+  v_pts integer := greatest(coalesce(p_campus_points, 0), 0);
+begin
+  if v_user_id is null then
+    raise exception 'Authentication required';
+  end if;
+
+  perform set_config('aqentra.trusted_rpc', 'true', true);
+
+  update public.profiles
+    set xp = coalesce(xp, 0) + v_xp,
+        campus_points = coalesce(campus_points, 0) + v_pts,
+        claimed_achievements = case
+          when p_claimed_achievement_id is not null
+               and not (coalesce(claimed_achievements, '{}') @> array[p_claimed_achievement_id])
+          then array_append(coalesce(claimed_achievements, '{}'), p_claimed_achievement_id)
+          else claimed_achievements
+        end,
+        updated_at = now()
+    where id = v_user_id
+    returning * into v_profile;
+
+  return v_profile;
+end;
+$$;
+
+create or replace function public.consume_inventory_item(
+  p_item_id text
+)
+returns public.profiles
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_user_id uuid := auth.uid();
+  v_profile public.profiles;
+  v_inv text[];
+  v_idx integer;
+begin
+  if v_user_id is null then
+    raise exception 'Authentication required';
+  end if;
+
+  select * into v_profile from public.profiles where id = v_user_id for update;
+  v_inv := coalesce(v_profile.inventory, '{}');
+  v_idx := array_position(v_inv, p_item_id);
+  if v_idx is null then
+    return v_profile;
+  end if;
+
+  perform set_config('aqentra.trusted_rpc', 'true', true);
+
+  v_inv := v_inv[1:v_idx-1] || v_inv[v_idx+1:coalesce(array_length(v_inv, 1), 0)];
+  update public.profiles
+    set inventory = v_inv,
+        updated_at = now()
+    where id = v_user_id
+    returning * into v_profile;
+
+  return v_profile;
 end;
 $$;
 
@@ -1292,6 +2180,10 @@ drop policy if exists "Authors can update own answers" on public.answers;
 create policy "Authors can update own answers" on public.answers
   for update using (auth.uid() = author_id);
 
+drop policy if exists "Authors or moderators can delete answers" on public.answers;
+create policy "Authors or moderators can delete answers" on public.answers
+  for delete using (auth.uid() = author_id or public.is_moderator_or_admin(auth.uid()));
+
 -- 10.4 Likes policies
 drop policy if exists "Likes viewable by everyone" on public.question_likes;
 create policy "Likes viewable by everyone" on public.question_likes for select using (true);
@@ -1353,6 +2245,16 @@ create policy "Participants can view messages" on public.chat_messages
 drop policy if exists "Participants can send messages" on public.chat_messages;
 create policy "Participants can send messages" on public.chat_messages
   for insert with check (
+    exists (
+      select 1 from public.tutoring_sessions s
+      where s.id = chat_messages.session_id
+        and (s.tutor_id = auth.uid() or s.student_id = auth.uid())
+    )
+  );
+
+drop policy if exists "Participants can mark messages seen" on public.chat_messages;
+create policy "Participants can mark messages seen" on public.chat_messages
+  for update using (
     exists (
       select 1 from public.tutoring_sessions s
       where s.id = chat_messages.session_id
@@ -1446,6 +2348,7 @@ create policy "Only admins can update wallet transactions" on public.wallet_tran
 -- ==============================================================================
 -- 11. ENABLE SUPABASE REALTIME
 -- ==============================================================================
+do $$ begin alter publication supabase_realtime add table public.profiles; exception when others then null; end $$;
 do $$ begin alter publication supabase_realtime add table public.questions; exception when others then null; end $$;
 do $$ begin alter publication supabase_realtime add table public.answers; exception when others then null; end $$;
 do $$ begin alter publication supabase_realtime add table public.chat_messages; exception when others then null; end $$;

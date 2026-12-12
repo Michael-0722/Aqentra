@@ -24,10 +24,28 @@ class QuestionRepository {
           )
           .order('created_at', ascending: false);
 
+      final currentUid = _client.auth.currentUser?.id;
+      Set<String> likedIds = {};
+      if (currentUid != null) {
+        try {
+          final likeRows = await _client
+              .from('question_likes')
+              .select('question_id')
+              .eq('user_id', currentUid);
+          likedIds = (likeRows as List)
+              .map((r) => r['question_id']?.toString())
+              .whereType<String>()
+              .toSet();
+        } catch (_) {}
+      }
+
       final questions = (res as List).map((row) {
         final author = row['author'] as Map<String, dynamic>?;
         final subjectRow = row['subject_row'] as Map<String, dynamic>?;
         final map = Map<String, dynamic>.from(row);
+        if (likedIds.contains(map['id']?.toString())) {
+          map['is_liked'] = true;
+        }
         if (subjectRow != null && subjectRow['name'] != null) {
           map['subject'] = subjectRow['name'];
         }
@@ -133,6 +151,69 @@ class QuestionRepository {
     }
   }
 
+  Future<List<Answer>> fetchAllAnswers({int limit = 250}) async {
+    if (_client == null) return [];
+    try {
+      final res = await _client
+          .from('answers')
+          .select('*, author:profiles!author_id(display_name, avatar_url, is_verified)')
+          .order('created_at', ascending: false)
+          .limit(limit);
+
+      return (res as List).map((row) {
+        final author = row['author'] as Map<String, dynamic>?;
+        final map = Map<String, dynamic>.from(row);
+        if (author != null) {
+          map['author_name'] = author['display_name'];
+          map['author_avatar'] = author['avatar_url'];
+          map['author_verified'] = author['is_verified'] ?? false;
+        }
+        return Answer.fromJson(map);
+      }).toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  void Function()? subscribeToFeed({
+    void Function(Question question)? onQuestionAdded,
+    void Function(Answer answer)? onAnswerAdded,
+  }) {
+    final client = _client;
+    if (client == null) return null;
+    final channel = client.channel('public:feed_live');
+    if (onQuestionAdded != null) {
+      channel.onPostgresChanges(
+        event: PostgresChangeEvent.insert,
+        schema: 'public',
+        table: 'questions',
+        callback: (payload) {
+          final record = payload.newRecord;
+          if (record.isEmpty) return;
+          try {
+            onQuestionAdded(Question.fromJson(record));
+          } catch (_) {}
+        },
+      );
+    }
+    if (onAnswerAdded != null) {
+      channel.onPostgresChanges(
+        event: PostgresChangeEvent.insert,
+        schema: 'public',
+        table: 'answers',
+        callback: (payload) {
+          final record = payload.newRecord;
+          if (record.isEmpty) return;
+          try {
+            onAnswerAdded(Answer.fromJson(record));
+          } catch (_) {}
+        },
+      );
+    }
+    channel.subscribe();
+    return () => client.removeChannel(channel);
+  }
+
   Future<Answer?> postAnswer({
     required String questionId,
     required String authorId,
@@ -194,6 +275,52 @@ class QuestionRepository {
             .update({'view_count': nextViewCount})
             .eq('id', questionId);
       } catch (_) {}
+    }
+  }
+
+  Future<bool> deleteQuestion(String questionId) async {
+    if (_client == null) return false;
+    try {
+      await _client.from('questions').delete().eq('id', questionId);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> updateQuestion({
+    required String questionId,
+    required String title,
+    required String body,
+    String? subject,
+  }) async {
+    if (_client == null) return false;
+    try {
+      final updates = <String, dynamic>{
+        'title': title,
+        'body': body,
+      };
+      if (subject != null) {
+        final subjId = await SupabaseService.ensureSubjectId(_client, subject);
+        if (subjId != null) updates['subject_id'] = subjId;
+      }
+      await _client.from('questions').update(updates).eq('id', questionId);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> updateAnswer({
+    required String answerId,
+    required String body,
+  }) async {
+    if (_client == null) return false;
+    try {
+      await _client.from('answers').update({'body': body}).eq('id', answerId);
+      return true;
+    } catch (_) {
+      return false;
     }
   }
 }

@@ -5,6 +5,7 @@ class WalletTransaction {
   final String type; // topup, escrow_hold, tutor_payout, platform_fee, refund, withdrawal
   final double amount;
   final String description;
+  final String? payoutQrUrl;
   final String status; // completed, pending, rejected
   final DateTime createdAt;
 
@@ -15,6 +16,7 @@ class WalletTransaction {
     required this.type,
     required this.amount,
     required this.description,
+    this.payoutQrUrl,
     this.status = 'completed',
     required this.createdAt,
   });
@@ -27,6 +29,7 @@ class WalletTransaction {
       type: json['type'] as String? ?? 'topup',
       amount: (json['amount'] as num?)?.toDouble() ?? 0.0,
       description: json['description'] as String? ?? '',
+      payoutQrUrl: json['payout_qr_url'] as String? ?? json['payoutQrUrl'] as String?,
       status: json['status'] as String? ?? 'completed',
       createdAt: json['created_at'] != null
           ? DateTime.tryParse(json['created_at'].toString()) ?? DateTime.now()
@@ -44,6 +47,7 @@ class WalletTransaction {
       'type': type,
       'amount': amount,
       'description': description,
+      if (payoutQrUrl != null) 'payout_qr_url': payoutQrUrl,
       'status': status,
       'created_at': createdAt.toIso8601String(),
     };
@@ -56,6 +60,7 @@ class WalletTransaction {
     String? type,
     double? amount,
     String? description,
+    String? payoutQrUrl,
     String? status,
     DateTime? createdAt,
   }) {
@@ -66,6 +71,7 @@ class WalletTransaction {
       type: type ?? this.type,
       amount: amount ?? this.amount,
       description: description ?? this.description,
+      payoutQrUrl: payoutQrUrl ?? this.payoutQrUrl,
       status: status ?? this.status,
       createdAt: createdAt ?? this.createdAt,
     );

@@ -292,4 +292,34 @@ class AdminRepository {
       if (rethrowOnError) rethrow;
     }
   }
+
+  Future<void> setModeratorRole(
+    String userId,
+    bool isModerator, {
+    bool rethrowOnError = false,
+  }) async {
+    if (_client == null) return;
+    try {
+      await _client
+          .from('profiles')
+          .update({'is_moderator': isModerator})
+          .eq('id', userId);
+    } catch (_) {
+      if (rethrowOnError) rethrow;
+    }
+  }
+
+  Future<void> setQuestionFlagStatus(
+    String questionId, {
+    required bool isFlagged,
+    required int flagCount,
+  }) async {
+    if (_client == null) return;
+    try {
+      await _client
+          .from('questions')
+          .update({'is_flagged': isFlagged, 'flag_count': flagCount})
+          .eq('id', questionId);
+    } catch (_) {}
+  }
 }

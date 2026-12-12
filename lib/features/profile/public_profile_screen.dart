@@ -4,6 +4,7 @@ import '../../core/theme/app_typography.dart';
 import '../../core/widgets/aqentra_avatar.dart';
 import '../../core/widgets/aqentra_bottom_sheet.dart';
 import '../../core/widgets/aqentra_button.dart';
+import '../../core/widgets/scholar_level_pill.dart';
 import '../../core/widgets/star_rating_row.dart';
 import '../../core/widgets/status_pill.dart';
 import '../../core/widgets/subject_pill.dart';
@@ -32,6 +33,24 @@ class PublicProfileScreen extends StatefulWidget {
 }
 
 class _PublicProfileScreenState extends State<PublicProfileScreen> {
+  bool _requestedPeerLoad = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_requestedPeerLoad) {
+      _requestedPeerLoad = true;
+      final appState = AqentraScope.of(context);
+      if (appState.currentUserId != widget.userId) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            appState.loadPeerProfile(widget.userId);
+          }
+        });
+      }
+    }
+  }
+
   void _navigateTo(String route) {
     if (widget.onNavigate != null) {
       widget.onNavigate!(route);
@@ -51,7 +70,7 @@ class _PublicProfileScreenState extends State<PublicProfileScreen> {
       title: 'Request Tutoring with ${user.displayName}',
       child: RequestTutoringSheetContent(
         tutor: user,
-        onSubmit: (subject, desc, durationMinutes, scheduledAt, isFlexible) {
+        onSubmit: (subject, desc, durationMinutes, scheduledAt, isFlexible, paymentMethod) {
           final appState = AqentraScope.of(context);
           final ok = appState.requestTutoring(
             tutorId: user.id,
@@ -60,8 +79,9 @@ class _PublicProfileScreenState extends State<PublicProfileScreen> {
             scheduledAt: scheduledAt,
             durationMinutes: durationMinutes,
             isFlexibleSchedule: isFlexible,
+            paymentMethod: paymentMethod,
           );
-          if (!mounted) return;
+          if (!mounted) return false;
           if (ok) {
             Navigator.of(context).pop();
             ScaffoldMessenger.of(context).showSnackBar(
@@ -74,18 +94,8 @@ class _PublicProfileScreenState extends State<PublicProfileScreen> {
                 behavior: SnackBarBehavior.floating,
               ),
             );
-          } else {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(
-                  appState.errorMessage ?? 'Unable to submit tutoring request.',
-                  style: const TextStyle(color: Colors.white),
-                ),
-                backgroundColor: AppColors.coral,
-                behavior: SnackBarBehavior.floating,
-              ),
-            );
           }
+          return ok;
         },
       ),
     );
@@ -95,21 +105,14 @@ class _PublicProfileScreenState extends State<PublicProfileScreen> {
   Widget build(BuildContext context) {
     final appState = AqentraScope.of(context);
 
-    // Look up person from tutors or currentUser
-    final matchingTutors = appState.tutors.where((t) => t.id == widget.userId);
-    final Person person;
-    if (matchingTutors.isNotEmpty) {
-      person = matchingTutors.first;
-    } else if (appState.currentUser != null && appState.currentUser!.id == widget.userId) {
-      person = appState.currentUser!;
-    } else {
-      person = Person(
-        id: widget.userId,
-        displayName: 'Campus Peer',
-        schoolName: 'Campus Network',
-        isTutor: false,
-      );
-    }
+    // Look up person from currentUser, tutors, or cached peer profiles
+    final Person person = appState.personForUser(widget.userId) ??
+        Person(
+          id: widget.userId,
+          displayName: 'Campus Peer',
+          schoolName: 'Campus Network',
+          isTutor: false,
+        );
 
     final userQuestions = appState.questions.where((q) => q.authorId == widget.userId).toList();
     final userAnswers = appState.answers.where((a) => a.authorId == widget.userId).toList();
@@ -160,6 +163,7 @@ class _PublicProfileScreenState extends State<PublicProfileScreen> {
                         radius: 36,
                         showOnlineDot: true,
                         isOnline: person.isOnline,
+                        equippedCosmetic: person.equippedCosmetic,
                       ),
                       const SizedBox(width: 16),
                       Expanded(
@@ -190,6 +194,41 @@ class _PublicProfileScreenState extends State<PublicProfileScreen> {
                               '${person.academicLevel ?? "Student"} • ${person.schoolName ?? "Campus Network"}',
                               style: AppTypography.bodySmall.copyWith(color: mutedText),
                             ),
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                ScholarLevelPill(xp: person.xp),
+                                if (person.equippedCosmetic != null)
+                                  Builder(
+                                    builder: (ctx) {
+                                      final cosmetic = appState.shopItems
+                                          .where((i) => i.id == person.equippedCosmetic)
+                                          .firstOrNull;
+                                      if (cosmetic == null) return const SizedBox.shrink();
+                                      return Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+                                        decoration: BoxDecoration(
+                                          color: AppColors.amber.withValues(alpha: isDark ? 0.16 : 0.12),
+                                          borderRadius: BorderRadius.circular(10),
+                                          border: Border.all(
+                                            color: AppColors.amber.withValues(alpha: 0.45),
+                                          ),
+                                        ),
+                                        child: Text(
+                                          '${cosmetic.icon} ${cosmetic.name}',
+                                          style: TextStyle(
+                                            fontSize: 10.5,
+                                            fontWeight: FontWeight.w700,
+                                            color: isDark ? AppColors.amber : AppColors.amberDark,
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                              ],
+                            ),
                           ],
                         ),
                       ),
@@ -218,6 +257,62 @@ class _PublicProfileScreenState extends State<PublicProfileScreen> {
                       ),
                     ),
                   ],
+                  if (person.equippedBadges.isNotEmpty) ...[
+                    const SizedBox(height: 14),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'SHOWCASED ACHIEVEMENTS',
+                            style: AppTypography.labelMedium.copyWith(
+                              fontSize: 10,
+                              letterSpacing: 0.6,
+                              fontWeight: FontWeight.w800,
+                              color: mutedText,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: person.equippedBadges.map((badgeId) {
+                              final ach = appState.achievements
+                                  .where((a) => a.id == badgeId)
+                                  .firstOrNull;
+                              if (ach == null) return const SizedBox.shrink();
+                              return Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                decoration: BoxDecoration(
+                                  color: AppColors.blurple.withValues(alpha: isDark ? 0.16 : 0.1),
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                    color: AppColors.blurple.withValues(alpha: 0.35),
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(ach.icon, style: const TextStyle(fontSize: 12)),
+                                    const SizedBox(width: 5),
+                                    Text(
+                                      ach.title,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: primaryText,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            }).toList(),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 16),
 
                   // Stats Row
@@ -240,8 +335,8 @@ class _PublicProfileScreenState extends State<PublicProfileScreen> {
                     ),
                   ),
 
-                  // Request Tutoring CTA (only for verified tutors / tutors)
-                  if (person.isTutor) ...[
+                  // Request Tutoring CTA (only for other tutors, never on own profile)
+                  if (person.isTutor && person.id != appState.currentUserId) ...[
                     const SizedBox(height: 16),
                     AqentraButton(
                       label: 'Request Tutoring →',
