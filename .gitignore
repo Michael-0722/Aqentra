@@ -65,3 +65,12 @@ supabase/.branches/
 *.docx
 *.pdf
 Aqentra_Chapter_1_and_2_Documentation.html
+
+# Unrelated docs, doc-generation scripts, and local agent config
+docs/
+aqentra_documentation/
+CHAPTER_*.md
+DEVELOPMENT_*.md
+scripts/
+.agents/
+skills-lock.json
